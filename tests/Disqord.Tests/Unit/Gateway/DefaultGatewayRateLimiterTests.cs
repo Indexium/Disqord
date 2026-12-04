@@ -56,9 +56,15 @@ public class DefaultGatewayRateLimiterTests
         public Uri? ResumeUri => throw new NotImplementedException();
         public ShardState State => throw new NotImplementedException();
         public CancellationToken StoppingToken => throw new NotImplementedException();
+        public DateTimeOffset? LastConnectedAt => throw new NotImplementedException();
+        public DateTimeOffset? LastReadyAt => throw new NotImplementedException();
+        public int ReconnectCount => throw new NotImplementedException();
+        public int ResumeCount => throw new NotImplementedException();
+        public int? LastCloseCode => throw new NotImplementedException();
         public ILogger Logger => NullLogger.Instance;
         public Task SendAsync(GatewayPayloadJsonModel payload, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task WaitForReadyAsync(CancellationToken cancellationToken) => throw new NotImplementedException();
+        public bool Reconnect(bool resume = true) => throw new NotImplementedException();
         public Task RunAsync(Uri? initialUri, CancellationToken stoppingToken) => throw new NotImplementedException();
         public ValueTask DisposeAsync() => throw new NotImplementedException();
     }

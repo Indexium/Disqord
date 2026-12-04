@@ -83,10 +83,13 @@ public partial class DefaultGatewayChunker
 
                 lock (_automaticChunkingLock)
                 {
-                    session.Guilds.Add(guild);
+                    // Once the batch is being chunked, a guild that arrives late is chunked on its own below.
+                    if (!session.IsChunking)
+                    {
+                        session.Guilds.Add(guild);
+                        return;
+                    }
                 }
-
-                return;
             }
 
             if (!ShouldChunk(shard, guild))

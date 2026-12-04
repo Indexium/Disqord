@@ -42,6 +42,15 @@ public readonly struct ShardSet : IEquatable<ShardSet>
     public int MaxConcurrency { get; }
 
     /// <summary>
+    ///     Gets the URI of the gateway the shards should connect to.
+    ///     If <see langword="null"/>, the default gateway is used.
+    /// </summary>
+    /// <remarks>
+    ///     This is not a part of the identity of the shard set.
+    /// </remarks>
+    public Uri? GatewayUri { get; init; }
+
+    /// <summary>
     ///     Instantiates a new <see cref="ShardSet"/> which represents the specified shards.
     /// </summary>
     /// <param name="shardIds"> The IDs of the shards. </param>

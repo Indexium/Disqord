@@ -40,6 +40,10 @@ public abstract class DiscordShardCoordinator : IShardCoordinator, IBindable<Dis
 
     private readonly Binder<DiscordClientBase> _binder;
 
+    // The session starts Discord still allows, as of when it was last asked. Zero has it asked again.
+    private readonly object _sessionStartLock = new();
+    private int _remainingSessionStarts;
+
     protected DiscordShardCoordinator(
         ILogger logger)
     {
@@ -66,11 +70,76 @@ public abstract class DiscordShardCoordinator : IShardCoordinator, IBindable<Dis
     {
         var gatewayData = await Client.FetchBotGatewayDataAsync(cancellationToken: stoppingToken).ConfigureAwait(false);
         var shardCount = gatewayData.RecommendedShardCount;
-        var maxConcurrency = gatewayData.Sessions.MaxConcurrency;
-        return ShardSet.FromCount(shardCount, maxConcurrency);
+        var sessions = gatewayData.Sessions;
+        Logger.LogInformation("{RemainingCount} of {MaxCount} session starts remain, the limit resets in {ResetAfter}.", sessions.RemainingCount, sessions.MaxCount, sessions.ResetAfter);
+        if (sessions.RemainingCount < shardCount)
+        {
+            // Identifying past the limit has Discord reset the token of the bot.
+            Logger.LogWarning("Starting {ShardCount} shards requires more session starts than the {RemainingCount} that remain. Waiting {ResetAfter} for the limit to reset...", shardCount, sessions.RemainingCount, sessions.ResetAfter);
+            await Task.Delay(sessions.ResetAfter, stoppingToken).ConfigureAwait(false);
+        }
+        else
+        {
+            lock (_sessionStartLock)
+            {
+                _remainingSessionStarts = sessions.RemainingCount;
+            }
+        }
+
+        return ShardSet.FromCount(shardCount, sessions.MaxConcurrency) with
+        {
+            GatewayUri = Uri.TryCreate(gatewayData.Url, UriKind.Absolute, out var gatewayUri)
+                ? gatewayUri
+                : null
+        };
     }
 
     /// <inheritdoc/>
+    /// <summary>
+    ///     Takes one of the session starts Discord allows the bot per day, waiting for the limit to reset when none are left.
+    ///     Identifying past the limit has Discord reset the token of the bot.
+    /// </summary>
+    /// <param name="stoppingToken"> The cancellation token to observe. </param>
+    protected async ValueTask ReserveSessionStartAsync(CancellationToken stoppingToken)
+    {
+        while (true)
+        {
+            lock (_sessionStartLock)
+            {
+                if (_remainingSessionStarts > 0)
+                {
+                    _remainingSessionStarts--;
+                    return;
+                }
+            }
+
+            IBotGatewaySessionData sessions;
+            try
+            {
+                sessions = (await Client.FetchBotGatewayDataAsync(cancellationToken: stoppingToken).ConfigureAwait(false)).Sessions;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Not knowing the limit is no reason to keep the shard offline.
+                Logger.LogWarning(ex, "Failed to fetch the session start limit. Identifying without it.");
+                return;
+            }
+
+            if (sessions.RemainingCount > 0)
+            {
+                lock (_sessionStartLock)
+                {
+                    _remainingSessionStarts = sessions.RemainingCount;
+                }
+
+                continue;
+            }
+
+            Logger.LogWarning("No session starts remain. Waiting {ResetAfter} for the limit to reset...", sessions.ResetAfter);
+            await Task.Delay(sessions.ResetAfter + TimeSpan.FromSeconds(1), stoppingToken).ConfigureAwait(false);
+        }
+    }
+
     public async ValueTask<ShardSet> GetShardSetAsync(CancellationToken stoppingToken)
     {
         var currentShardSet = CurrentShardSet;

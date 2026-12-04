@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -20,8 +21,10 @@ public class ReadyDispatchHandler : DispatchHandler<ReadyJsonModel, ReadyEventAr
     private readonly IThreadSafeDictionary<ShardId, DelayToken> _delays;
 
     private readonly Tcs _readyTcs;
-    private int? _pendingReadyShards;
-    private int _readyShards;
+
+    // The shards that fired their ready event.
+    private readonly Dictionary<ShardId, IShard> _readyShards;
+    private int _shardCount;
 
     public ReadyDispatchHandler()
     {
@@ -29,24 +32,46 @@ public class ReadyDispatchHandler : DispatchHandler<ReadyJsonModel, ReadyEventAr
 
         _delays = ThreadSafeDictionary.Monitor.Create<ShardId, DelayToken>();
         _readyTcs = new();
+        _readyShards = new();
     }
 
-    private void NotifyShardReady()
+    private void NotifyShardReady(IShard shard)
     {
-        var pendingReadyShards = _pendingReadyShards;
-        if (pendingReadyShards == null)
-            return;
-
-        if (Interlocked.Increment(ref _readyShards) == pendingReadyShards)
+        lock (_readyShards)
         {
+            _readyShards[shard.Id] = shard;
+
+            // Goes by the shards that run now, so that the ones of a shard set that was replaced do not stand in for them.
+            foreach (var currentShard in shard.ApiClient.Shards.Values)
+            {
+                if (!_readyShards.TryGetValue(currentShard.Id, out var readyShard) || readyShard != currentShard)
+                    return;
+            }
+
             _readyTcs.Complete();
-            _pendingReadyShards = null;
         }
     }
 
     public override async ValueTask<ReadyEventArgs?> HandleDispatchAsync(IShard shard, ReadyJsonModel model)
     {
-        _pendingReadyShards ??= shard.ApiClient.Shards.Count;
+        lock (_readyShards)
+        {
+            if (_shardCount != shard.Id.Count)
+            {
+                // The shard set was replaced, so whatever was tracked for the shards of the previous one no longer applies.
+                _shardCount = shard.Id.Count;
+                _readyShards.Clear();
+                PendingGuilds.Clear();
+                _delays.Clear();
+            }
+        }
+
+        if (_delays.TryRemove(shard.Id, out var previousDelay))
+        {
+            // The session that delay was waiting on is gone.
+            previousDelay.Tcs.Cancel();
+            shard.Logger.LogWarning("The ready delay was overwritten by a new session.");
+        }
 
         CacheProvider.Reset(shard.Id);
         var pendingGuilds = ThreadSafeDictionary.Monitor.Wrap(model.Guilds.ToDictionary(x => x.Id, x => !x.Unavailable.GetValueOrDefault()));
@@ -80,7 +105,7 @@ public class ReadyDispatchHandler : DispatchHandler<ReadyJsonModel, ReadyEventAr
         {
             shard.Logger.LogInformation("Ready as {0} with {1} pending guilds.", Dispatcher.CurrentUser.Tag, guildIds.Length);
             await InvokeEventAsync(e).ConfigureAwait(false);
-            NotifyShardReady();
+            NotifyShardReady(shard);
             return null;
         }
 
@@ -125,25 +150,19 @@ public class ReadyDispatchHandler : DispatchHandler<ReadyJsonModel, ReadyEventAr
 
     private async Task DelayReadyAsync(IShard shard, ReadyEventArgs e, Task chunkingTask)
     {
-        if (_delays.TryGetValue(shard.Id, out var delay))
-        {
-            // If a disconnection happened cancel the already existing delay.
-            delay.Tcs.Cancel();
-            shard.Logger.LogWarning("The ready delay was overwritten by a new session.");
-        }
-
         var sw = Stopwatch.StartNew();
-        using (delay = new DelayToken(shard.StoppingToken))
+        using (var delay = new DelayToken(shard.StoppingToken))
         {
             _delays[shard.Id] = delay;
             try
             {
-                await delay.Tcs.Task.ConfigureAwait(false);
+                var result = await WaitForPendingGuildsAsync(shard, delay).ConfigureAwait(false)
+                    ? "Received all pending guilds"
+                    : "Stopped waiting for the pending guilds";
 
-                // The task finished meaning all pending guilds were received.
                 if (Dispatcher.ReadyEventDelayMode == ReadyEventDelayMode.Members && Client.Chunker is IAutomaticGatewayMemberChunker { IsEnabled: true })
                 {
-                    shard.Logger.LogInformation("Received all pending guilds in {0}ms. Waiting for member chunking...", sw.ElapsedMilliseconds);
+                    shard.Logger.LogInformation("{0} in {1}ms. Waiting for member chunking...", result, sw.ElapsedMilliseconds);
 
                     sw.Restart();
                     await chunkingTask.WaitAsync(shard.StoppingToken).ConfigureAwait(false);
@@ -152,16 +171,70 @@ public class ReadyDispatchHandler : DispatchHandler<ReadyJsonModel, ReadyEventAr
                 }
                 else
                 {
-                    shard.Logger.LogInformation("Ready. Received all pending guilds in {0}ms.", sw.ElapsedMilliseconds);
+                    shard.Logger.LogInformation("Ready. {0} in {1}ms.", result, sw.ElapsedMilliseconds);
                 }
 
                 await InvokeEventAsync(e).ConfigureAwait(false);
 
-                NotifyShardReady();
+                NotifyShardReady(shard);
             }
             catch (OperationCanceledException)
             { }
         }
+    }
+
+    /// <summary>
+    ///     Waits for the pending guilds of the shard.
+    ///     Gives up on the ones that are left once none of them arrived for the configured timeout.
+    /// </summary>
+    /// <returns>
+    ///     <see langword="true"/> if all pending guilds were received.
+    /// </returns>
+    private async Task<bool> WaitForPendingGuildsAsync(IShard shard, DelayToken delay)
+    {
+        var timeout = Dispatcher.ReadyEventDelayTimeout;
+        if (timeout == Timeout.InfiniteTimeSpan)
+        {
+            await delay.Tcs.Task.ConfigureAwait(false);
+            return true;
+        }
+
+        while (true)
+        {
+            var pendingCount = GetPendingGuildCount(shard.Id);
+            try
+            {
+                await delay.Tcs.Task.WaitAsync(timeout).ConfigureAwait(false);
+                return true;
+            }
+            catch (TimeoutException)
+            {
+                // No guild can arrive while the shard is reconnecting, so that time does not count against them.
+                if (delay.Tcs.Task.IsCompleted || GetPendingGuildCount(shard.Id) != pendingCount || shard.State != ShardState.Ready)
+                    continue;
+            }
+
+            // Only the delay of the current session gets to act on the shard.
+            if (!_delays.TryGetValue(shard.Id, out var currentDelay) || currentDelay.Tcs != delay.Tcs)
+            {
+                await delay.Tcs.Task.ConfigureAwait(false);
+                return true;
+            }
+
+            _delays.Remove(shard.Id);
+            shard.Logger.LogWarning("{0} pending guilds are still unavailable after {1}ms without any becoming available. No longer delaying ready for them.", pendingCount, (int) timeout.TotalMilliseconds);
+
+            // The remaining guilds stay pending, so they are still handled as becoming available when they arrive.
+            (Client.Chunker as IAutomaticGatewayMemberChunker)?.OnPendingGuildsReceived(shard.Id);
+            return false;
+        }
+    }
+
+    private int GetPendingGuildCount(ShardId shardId)
+    {
+        return PendingGuilds.TryGetValue(shardId, out var guilds)
+            ? guilds.Count
+            : 0;
     }
 
     private readonly struct DelayToken : IDisposable

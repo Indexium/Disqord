@@ -88,6 +88,43 @@ public interface IShard : ILogging, IAsyncDisposable
     CancellationToken StoppingToken { get; }
 
     /// <summary>
+    ///     Gets when this shard last connected to the gateway.
+    /// </summary>
+    DateTimeOffset? LastConnectedAt { get; }
+
+    /// <summary>
+    ///     Gets when this shard last became ready, i.e. identified or resumed a session.
+    /// </summary>
+    DateTimeOffset? LastReadyAt { get; }
+
+    /// <summary>
+    ///     Gets the amount of times this shard connected to the gateway after its first connection.
+    /// </summary>
+    int ReconnectCount { get; }
+
+    /// <summary>
+    ///     Gets the amount of sessions this shard resumed.
+    /// </summary>
+    int ResumeCount { get; }
+
+    /// <summary>
+    ///     Gets the code the gateway last closed the connection of this shard with.
+    /// </summary>
+    int? LastCloseCode { get; }
+
+    /// <summary>
+    ///     Requests this shard to drop its current gateway connection and connect again.
+    /// </summary>
+    /// <param name="resume">
+    ///     Whether the session should be resumed.
+    ///     If <see langword="false"/>, the session is dropped and a new one is identified.
+    /// </param>
+    /// <returns>
+    ///     <see langword="true"/> if the shard had a connection to drop.
+    /// </returns>
+    bool Reconnect(bool resume = true);
+
+    /// <summary>
     ///     Sends a payload via the gateway.
     /// </summary>
     /// <param name="payload"> The payload to send. </param>

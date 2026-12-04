@@ -17,6 +17,16 @@ public interface IGatewayHeartbeater : IBindable<IShard>, ILogging
 
     TimeSpan? Latency { get; }
 
+    /// <summary>
+    ///     Gets when the last heartbeat was sent.
+    /// </summary>
+    DateTimeOffset? LastSentAt { get; }
+
+    /// <summary>
+    ///     Gets when the gateway last acknowledged a heartbeat.
+    /// </summary>
+    DateTimeOffset? LastAcknowledgedAt { get; }
+
     ValueTask StartAsync(TimeSpan interval, CancellationToken stoppingToken);
 
     ValueTask StopAsync();

@@ -16,6 +16,8 @@ namespace Disqord.WebSocket.Default.Discord
     {
         public const int ReceiveBufferSize = 8192;
 
+        private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
         public ILogger Logger { get; }
 
         private readonly IWebSocketClientFactory _webSocketClientFactory;
@@ -26,7 +28,6 @@ namespace Disqord.WebSocket.Default.Discord
         private readonly SemaphoreSlim _sendSemaphore;
 
         private readonly SemaphoreSlim _receiveSemaphore;
-        private readonly byte[] _receiveBuffer;
         private readonly MemoryStream _receiveStream;
         private Stream? _receiveZLibStream;
 
@@ -47,7 +48,6 @@ namespace Disqord.WebSocket.Default.Discord
             _sendSemaphore = new SemaphoreSlim(1, 1);
 
             _receiveSemaphore = new SemaphoreSlim(1, 1);
-            _receiveBuffer = new byte[ReceiveBufferSize];
             _receiveStream = new MemoryStream(ReceiveBufferSize * 2);
         }
 
@@ -109,27 +109,33 @@ namespace Disqord.WebSocket.Default.Discord
                 var webSocket = connection.WebSocket;
 
                 // See Connection.LimboCts for more info on cancellation.
-                var sendTask = webSocket.SendAsync(memory, WebSocketMessageType.Text, true, connection.LimboCts.Token).AsTask();
-                using (var infiniteCts = Cts.Linked(cancellationToken))
+                var sendTask = webSocket.SendAsync(memory, WebSocketMessageType.Text, true, connection.LimboCts.Token);
+                if (!sendTask.IsCompletedSuccessfully)
                 {
-                    var infiniteTask = Task.Delay(Timeout.Infinite, infiniteCts.Token);
-                    await Task.WhenAny(infiniteTask, sendTask).ConfigureAwait(false);
-                    infiniteCts.Cancel();
+                    await WaitAsync(sendTask.AsTask(), webSocket, cancellationToken).ConfigureAwait(false);
                 }
+            }
+        }
 
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException(cancellationToken);
-                }
-
-                try
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException ex)
-                {
-                    throw new WebSocketClosedException(webSocket.CloseStatus, webSocket.CloseMessage, ex);
-                }
+        /// <summary>
+        ///     Waits for a send or receive that was started with <see cref="Connection.LimboCts"/>,
+        ///     observing the actual cancellation token without passing it to the web socket.
+        /// </summary>
+        private static async Task WaitAsync(Task task, IWebSocketClient webSocket, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The operation is left to end with the connection, so its outcome is observed here.
+                _ = task.ContinueWith(static task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (OperationCanceledException ex)
+            {
+                throw new WebSocketClosedException(webSocket.CloseStatus, webSocket.CloseMessage, ex);
             }
         }
 
@@ -141,6 +147,7 @@ namespace Disqord.WebSocket.Default.Discord
 
                 var connection = GetConnection();
                 var webSocket = connection.WebSocket;
+                var receiveBuffer = connection.ReceiveBuffer;
 
                 // Ensures that the receive stream is fully read and the underlying DeflateStream acknowledges the ZLib suffix.
                 if (_supportsZLib && _wasLastPayloadZLib && _receiveStream.Position != _receiveStream.Length)
@@ -154,27 +161,17 @@ namespace Disqord.WebSocket.Default.Discord
                 do
                 {
                     // See Connection.LimboCts for more info on cancellation.
-                    var receiveTask = webSocket.ReceiveAsync(_receiveBuffer, connection.LimboCts.Token).AsTask();
-                    using (var infiniteCts = Cts.Linked(cancellationToken))
-                    {
-                        var infiniteTask = Task.Delay(Timeout.Infinite, infiniteCts.Token);
-                        await Task.WhenAny(infiniteTask, receiveTask).ConfigureAwait(false);
-                        infiniteCts.Cancel();
-                    }
-
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        throw new OperationCanceledException(cancellationToken);
-                    }
-
+                    var receiveTask = webSocket.ReceiveAsync(receiveBuffer, connection.LimboCts.Token);
                     WebSocketResult result;
-                    try
+                    if (receiveTask.IsCompletedSuccessfully)
                     {
-                        result = await receiveTask.ConfigureAwait(false);
+                        result = receiveTask.Result;
                     }
-                    catch (OperationCanceledException ex)
+                    else
                     {
-                        throw new WebSocketClosedException(webSocket.CloseStatus, webSocket.CloseMessage, ex);
+                        var task = receiveTask.AsTask();
+                        await WaitAsync(task, webSocket, cancellationToken).ConfigureAwait(false);
+                        result = await task.ConfigureAwait(false);
                     }
 
                     if (result.MessageType == WebSocketMessageType.Close)
@@ -183,14 +180,17 @@ namespace Disqord.WebSocket.Default.Discord
                         var closeMessage = webSocket.CloseMessage;
                         try
                         {
-                            await webSocket.CloseOutputAsync(closeStatus.GetValueOrDefault(), closeMessage, default).ConfigureAwait(false);
+                            using (var cts = new Cts(CloseTimeout))
+                            {
+                                await webSocket.CloseOutputAsync(closeStatus.GetValueOrDefault(), closeMessage, cts.Token).ConfigureAwait(false);
+                            }
                         }
                         catch { }
 
                         throw new WebSocketClosedException(closeStatus, closeMessage);
                     }
 
-                    _receiveStream.Write(_receiveBuffer.AsSpan(0, result.Count));
+                    _receiveStream.Write(receiveBuffer.AsSpan(0, result.Count));
                     if (!result.EndOfMessage)
                         continue;
 
@@ -221,27 +221,48 @@ namespace Disqord.WebSocket.Default.Discord
         {
             ThrowIfDisposed();
 
-            using (await _sendSemaphore.EnterAsync(cancellationToken).ConfigureAwait(false))
-            using (await _receiveSemaphore.EnterAsync(cancellationToken).ConfigureAwait(false))
+            var connection = _connection;
+            if (connection == null)
             {
-                var connection = _connection;
-                if (connection == null)
-                {
-                    return;
-                }
-
-                _connection = null;
-                if (connection.WebSocket.State != WebSocketState.Aborted)
-                {
-                    try
-                    {
-                        await connection.WebSocket.CloseAsync(closeStatus, closeMessage, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch { }
-                }
-
-                connection.Dispose();
+                return;
             }
+
+            // A peer that never answers the close frame, or a send that never completes, must not hold the close forever.
+            using (var cts = Cts.Linked(cancellationToken))
+            {
+                cts.CancelAfter(CloseTimeout);
+                try
+                {
+                    using (await _sendSemaphore.EnterAsync(cts.Token).ConfigureAwait(false))
+                    using (await _receiveSemaphore.EnterAsync(cts.Token).ConfigureAwait(false))
+                    {
+                        if (_connection != connection)
+                        {
+                            return;
+                        }
+
+                        _connection = null;
+                        if (connection.WebSocket.State != WebSocketState.Aborted)
+                        {
+                            try
+                            {
+                                await connection.WebSocket.CloseAsync(closeStatus, closeMessage, cts.Token).ConfigureAwait(false);
+                            }
+                            catch { }
+                        }
+
+                        connection.Dispose();
+                        return;
+                    }
+                }
+                catch (OperationCanceledException)
+                { }
+            }
+
+            // The graceful close did not get its turn in time, so the connection is dropped,
+            // which also ends whichever send or receive was in its way.
+            Interlocked.CompareExchange(ref _connection, null, connection);
+            connection.Dispose();
         }
 
         public async ValueTask DisposeAsync()
@@ -276,10 +297,16 @@ namespace Disqord.WebSocket.Default.Discord
             /// </summary>
             public Cts LimboCts { get; }
 
+            /// <summary>
+            ///     Owned by the connection, as a receive that was cancelled keeps the buffer until the connection is gone.
+            /// </summary>
+            public byte[] ReceiveBuffer { get; }
+
             public Connection(IWebSocketClient webSocket)
             {
                 WebSocket = webSocket;
                 LimboCts = new Cts();
+                ReceiveBuffer = new byte[ReceiveBufferSize];
             }
 
             public void Dispose()

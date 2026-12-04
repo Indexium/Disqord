@@ -1,5 +1,5 @@
 using System;
-using System.Runtime.CompilerServices;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Disqord.Gateway.Api;
@@ -33,20 +33,11 @@ public class LocalDiscordShardCoordinator : DiscordShardCoordinator
     /// </remarks>
     protected ShardSet CustomShardSet { get; }
 
-    /// <summary>
-    ///     Gets or sets the semaphore.
-    /// </summary>
-    protected SemaphoreSlim? IdentifySemaphore { get; set; }
-
-    /// <summary>
-    ///     Gets or sets the semaphore reset timer.
-    /// </summary>
-    protected Timer? IdentifySemaphoreResetTimer { get; set; }
-
-    /// <summary>
-    ///     Gets or sets whether <see cref="IdentifySemaphoreResetTimer"/> is currently running.
-    /// </summary>
-    protected bool IsResetting { get; set; }
+    // Discord allows one identify per identify delay for each rate-limit key, i.e. the shard index modulo the max concurrency.
+    // The buckets outlive the shard sets, as Discord does not forget the identifies of the previous set.
+    private readonly Dictionary<int, SemaphoreSlim> _identifyBuckets = new();
+    private readonly Dictionary<ShardId, SemaphoreSlim> _heldIdentifyBuckets = new();
+    private int _maxConcurrency = 1;
 
     public LocalDiscordShardCoordinator(
         IOptions<LocalDiscordShardCoordinatorConfiguration> options,
@@ -74,91 +65,56 @@ public class LocalDiscordShardCoordinator : DiscordShardCoordinator
             Logger.LogInformation("Using a custom total shard amount of {ShardCount}.", currentShardSet.ShardIds.Count);
         }
 
-        lock (this)
+        lock (_identifyBuckets)
         {
             CurrentShardSet = currentShardSet;
-            IdentifySemaphore = new SemaphoreSlim(currentShardSet.MaxConcurrency, currentShardSet.MaxConcurrency);
+            _maxConcurrency = currentShardSet.MaxConcurrency;
         }
 
         return currentShardSet;
     }
 
     /// <inheritdoc/>
-    public override ValueTask OnShardSetInvalidated(CancellationToken stoppingToken)
+    public override async ValueTask WaitToIdentifyShardAsync(ShardId shardId, CancellationToken stoppingToken)
     {
-        lock (this)
+        SemaphoreSlim? bucket;
+        lock (_identifyBuckets)
         {
-            IdentifySemaphore = null;
-            IdentifySemaphoreResetTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            var key = shardId.Index % _maxConcurrency;
+            if (!_identifyBuckets.TryGetValue(key, out bucket))
+            {
+                _identifyBuckets[key] = bucket = new SemaphoreSlim(1, 1);
+            }
         }
 
-        return base.OnShardSetInvalidated(stoppingToken);
-    }
-
-    /// <inheritdoc/>
-    public override ValueTask WaitToIdentifyShardAsync(ShardId shardId, CancellationToken stoppingToken)
-    {
-        lock (this)
+        await ReserveSessionStartAsync(stoppingToken).ConfigureAwait(false);
+        await bucket.WaitAsync(stoppingToken).ConfigureAwait(false);
+        lock (_identifyBuckets)
         {
-            var currentShardSet = CurrentShardSet;
-            var semaphore = IdentifySemaphore;
-            Guard.IsNotDefault(currentShardSet);
-            Guard.IsNotNull(semaphore);
-
-            return new(semaphore.WaitAsync(stoppingToken));
+            _heldIdentifyBuckets[shardId] = bucket;
         }
     }
 
     /// <inheritdoc/>
     public override ValueTask OnShardIdentifySent(ShardId shardId, CancellationToken stoppingToken)
     {
-        lock (this)
+        SemaphoreSlim? bucket;
+        lock (_identifyBuckets)
         {
-            if (IsResetting)
+            if (!_heldIdentifyBuckets.Remove(shardId, out bucket))
+            {
                 return default;
-
-            IsResetting = true;
-
-            if (IdentifySemaphoreResetTimer == null)
-            {
-                IdentifySemaphoreResetTimer = new Timer(static state =>
-                {
-                    var @this = Unsafe.As<LocalDiscordShardCoordinator>(state!);
-                    lock (@this)
-                    {
-                        try
-                        {
-                            if (@this.IdentifySemaphore != null)
-                            {
-                                var releaseCount = @this.CurrentShardSet.MaxConcurrency - @this.IdentifySemaphore.CurrentCount;
-                                if (releaseCount >= 1)
-                                {
-                                    @this.IdentifySemaphore.Release(releaseCount);
-                                }
-                            }
-
-                            if (@this.IdentifySemaphoreResetTimer != null)
-                            {
-                                @this.IdentifySemaphoreResetTimer.Change(Timeout.Infinite, Timeout.Infinite);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            @this.Logger.LogError(ex, "An exception occurred in the coordinator semaphore timer.");
-                        }
-                        finally
-                        {
-                            @this.IsResetting = false;
-                        }
-                    }
-                }, this, IdentifyDelay, Timeout.InfiniteTimeSpan);
-            }
-            else
-            {
-                IdentifySemaphoreResetTimer.Change(IdentifyDelay, Timeout.InfiniteTimeSpan);
             }
         }
 
+        _ = ReleaseAsync(bucket);
         return default;
+    }
+
+    private async Task ReleaseAsync(SemaphoreSlim bucket)
+    {
+        // The next shard of the bucket gets its turn once Discord accepts another identify for it.
+        await Task.Delay(IdentifyDelay).ConfigureAwait(false);
+        bucket.Release();
     }
 }

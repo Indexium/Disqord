@@ -82,15 +82,74 @@ public class DefaultShard : IShard
     /// <inheritdoc/>
     public CancellationToken StoppingToken { get; private set; }
 
+    /// <inheritdoc/>
+    public DateTimeOffset? LastConnectedAt => ToDateTimeOffset(Interlocked.Read(ref _lastConnectedTicks));
+
+    /// <inheritdoc/>
+    public DateTimeOffset? LastReadyAt => ToDateTimeOffset(Interlocked.Read(ref _lastReadyTicks));
+
+    /// <inheritdoc/>
+    public int ReconnectCount => Math.Max(Volatile.Read(ref _connectionGeneration) - 1, 0);
+
+    /// <inheritdoc/>
+    public int ResumeCount => _resumeCount;
+
+    /// <inheritdoc/>
+    public int? LastCloseCode
+    {
+        get
+        {
+            var closeCode = _lastCloseCode;
+            return closeCode != NoCloseCode
+                ? closeCode
+                : null;
+        }
+    }
+
     private const int NoSequence = -1;
+    private const int NoCloseCode = -1;
+    private const long NoTicks = -1;
+
+    // Any close status other than 1000 and 1001 lets Discord keep the session for a resume.
+    private const int ResumableCloseStatus = 4000;
+    private const int NormalCloseStatus = 1000;
+
+    // The amount of connections in a row that have to fail before the resume gateway is given up on.
+    private const int ResumeUriFailureLimit = 3;
+
+    // How long a session has to stay ready for its connection to count as a healthy one.
+    private static readonly TimeSpan HealthyDuration = TimeSpan.FromSeconds(10);
+
+    private readonly TimeSpan _connectTimeout;
+    private readonly TimeSpan _handshakeTimeout;
+    private readonly TimeSpan _maximumReconnectDelay;
 
     private readonly object _stateLock = new();
     private readonly Cts _stoppedCts = new();
+    private readonly CancellationToken _stoppedToken;
     private ShardState _state;
     private Tcs? _readyTcs;
     private int _readyGeneration;
     private volatile int _sequence = NoSequence;
     private ExceptionDispatchInfo? _stopExceptionInfo;
+
+    // Cancelled to drop the current connection without stopping the shard.
+    private Cts? _connectionCts;
+
+    // Set by Reconnect(): whether the dropped connection's session should be resumed.
+    private bool? _reconnectResumes;
+
+    // Incremented with each connection, which is also when the rate-limiter is reset.
+    private int _connectionGeneration;
+
+    // The amount of payloads that passed the ready check of their session and are being sent.
+    private int _readySends;
+
+    private bool _holdsIdentifySlot;
+    private long _lastConnectedTicks = NoTicks;
+    private long _lastReadyTicks = NoTicks;
+    private volatile int _resumeCount;
+    private volatile int _lastCloseCode = NoCloseCode;
 
     public DefaultShard(
         ShardId id,
@@ -107,6 +166,10 @@ public class DefaultShard : IShard
         Capabilities = configuration.Capabilities;
         LargeGuildThreshold = configuration.LargeGuildThreshold;
         Presence = configuration.Presence;
+        _connectTimeout = configuration.ConnectTimeout;
+        _handshakeTimeout = configuration.HandshakeTimeout;
+        _maximumReconnectDelay = configuration.MaximumReconnectDelay;
+        _stoppedToken = _stoppedCts.Token;
         Logger = loggerFactory.CreateLogger($"Shard #{id.Index}");
         ApiClient = apiClient;
         Serializer = apiClient.Serializer;
@@ -125,7 +188,7 @@ public class DefaultShard : IShard
 
         if (!RequiresReady(payload.Op))
         {
-            await InternalSendAsync(payload, cancellationToken).ConfigureAwait(false);
+            await InternalSendAsync(payload, null, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -135,29 +198,53 @@ public class DefaultShard : IShard
             var readyGeneration = await InternalWaitForReadyAsync(minimumReadyGeneration, cancellationToken).ConfigureAwait(false);
             try
             {
-                await InternalSendAsync(payload, cancellationToken).ConfigureAwait(false);
-                return;
+                if (await InternalSendAsync(payload, readyGeneration, cancellationToken).ConfigureAwait(false))
+                    return;
+
+                Logger.LogDebug("The session ended before payload {0} could be sent. Retrying after the next ready session...", payload.Op);
             }
             catch (WebSocketClosedException ex) when (IsRecoverable(ex))
             {
                 Logger.LogDebug(ex, "The connection was closed while sending payload: {0}. Retrying after the next ready session...", payload.Op);
-                minimumReadyGeneration = readyGeneration + 1;
             }
+
+            minimumReadyGeneration = readyGeneration + 1;
         }
     }
 
-    private async Task InternalSendAsync(GatewayPayloadJsonModel payload, CancellationToken cancellationToken)
+    /// <summary>
+    ///     Sends the payload, unless it is bound to a ready session that ended while it waited for the rate-limit.
+    /// </summary>
+    private async Task<bool> InternalSendAsync(GatewayPayloadJsonModel payload, int? readyGeneration, CancellationToken cancellationToken)
     {
         await RateLimiter.WaitAsync(payload.Op, cancellationToken).ConfigureAwait(false);
+
+        // Read after the wait: a reconnect resets the rate-limiter, which is what lets the payloads queued up for it through,
+        // and the slot such a payload took is one of the new connection.
+        var connectionGeneration = Volatile.Read(ref _connectionGeneration);
+        if (readyGeneration != null)
+        {
+            Interlocked.Increment(ref _readySends);
+        }
+
         try
         {
+            // Those payloads must not go out before the new session is ready,
+            // as the gateway would close the connection for not being authenticated.
+            if (readyGeneration != null && !IsReady(readyGeneration.Value))
+            {
+                ReleaseRateLimit(payload.Op, connectionGeneration);
+                return false;
+            }
+
             Logger.LogTrace("Sending payload: {0}.", payload.Op);
             await Gateway.SendAsync(payload, cancellationToken).ConfigureAwait(false);
             RateLimiter.NotifyCompletion(payload.Op);
+            return true;
         }
         catch (Exception ex)
         {
-            RateLimiter.Release(payload.Op);
+            ReleaseRateLimit(payload.Op, connectionGeneration);
 
             if (ex is not OperationCanceledException and not WebSocketClosedException)
             {
@@ -165,6 +252,22 @@ public class DefaultShard : IShard
             }
 
             throw;
+        }
+        finally
+        {
+            if (readyGeneration != null)
+            {
+                Interlocked.Decrement(ref _readySends);
+            }
+        }
+    }
+
+    private void ReleaseRateLimit(GatewayPayloadOperation operation, int connectionGeneration)
+    {
+        // A slot taken on a previous connection is already back: the rate-limiter was reset since.
+        if (connectionGeneration == Volatile.Read(ref _connectionGeneration))
+        {
+            RateLimiter.Release(operation);
         }
     }
 
@@ -180,11 +283,24 @@ public class DefaultShard : IShard
         return exception.CloseStatus == null || ((GatewayCloseCode) exception.CloseStatus.Value).IsRecoverable();
     }
 
+    private bool IsReady(int readyGeneration)
+    {
+        lock (_stateLock)
+        {
+            return _state == ShardState.Ready && _readyGeneration == readyGeneration;
+        }
+    }
+
     /// <inheritdoc/>
     public Task WaitForReadyAsync(CancellationToken cancellationToken)
     {
         lock (_stateLock)
         {
+            if (_stopExceptionInfo != null)
+            {
+                return Task.FromException(_stopExceptionInfo.SourceException);
+            }
+
             if (_state == ShardState.Ready)
             {
                 return Task.CompletedTask;
@@ -201,7 +317,7 @@ public class DefaultShard : IShard
             _stopExceptionInfo?.Throw();
         }
 
-        using (var cts = Cts.Linked(cancellationToken, _stoppedCts.Token))
+        using (var cts = Cts.Linked(cancellationToken, _stoppedToken))
         {
             while (true)
             {
@@ -238,16 +354,46 @@ public class DefaultShard : IShard
     }
 
     /// <inheritdoc/>
+    public bool Reconnect(bool resume = true)
+    {
+        Cts? connectionCts;
+        lock (_stateLock)
+        {
+            connectionCts = _connectionCts;
+            if (connectionCts == null)
+            {
+                return false;
+            }
+
+            // A request that drops the session wins over one that keeps it.
+            _reconnectResumes = resume && _reconnectResumes != false;
+        }
+
+        try
+        {
+            connectionCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The connection ended on its own in the meantime.
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc/>
     public async Task RunAsync(Uri? initialUri, CancellationToken stoppingToken)
     {
         StoppingToken = stoppingToken;
         try
         {
             await InternalRunAsync(initialUri, stoppingToken).ConfigureAwait(false);
-            OnStopped(new OperationCanceledException(stoppingToken));
         }
         catch (Exception ex)
         {
+            SessionId = null;
+            ResumeUri = null;
+            Sequence = null;
             OnStopped(ex);
             throw;
         }
@@ -255,78 +401,146 @@ public class DefaultShard : IShard
 
     private void OnStopped(Exception exception)
     {
+        Tcs? readyTcs;
         lock (_stateLock)
         {
-            _stopExceptionInfo = ExceptionDispatchInfo.Capture(exception);
+            // The first reason is the actual one, e.g. the disposal that follows a stop is not.
+            _stopExceptionInfo ??= ExceptionDispatchInfo.Capture(exception);
+            readyTcs = _readyTcs;
+            _readyTcs = null;
+        }
+
+        // Nothing will make the shard ready anymore.
+        if (exception is OperationCanceledException canceledException)
+        {
+            readyTcs?.Cancel(canceledException.CancellationToken);
+        }
+        else
+        {
+            readyTcs?.Throw(exception);
         }
 
         _stoppedCts.Cancel();
     }
 
-    private async Task InternalConnectAsync(Uri? uri, CancellationToken stoppingToken)
+    private async Task InternalConnectAsync(Uri? uri, CancellationToken connectionToken)
     {
-        await SetStateAsync(ShardState.Connecting, stoppingToken).ConfigureAwait(false);
+        await SetStateAsync(ShardState.Connecting, StoppingToken).ConfigureAwait(false);
 
-        var attempt = 0;
-        var delay = 2500;
-        while (!stoppingToken.IsCancellationRequested)
+        if (SessionId == null)
         {
+            // A shard that has to identify takes its turn before connecting,
+            // so that it never keeps a connection open while waiting for it.
+            await AcquireIdentifySlotAsync(connectionToken).ConfigureAwait(false);
+        }
+
+        Logger.LogDebug("Connecting to the gateway...");
+        using (var cts = Cts.Linked(connectionToken))
+        {
+            cts.CancelAfter(_connectTimeout);
             try
             {
-                if (attempt == 0)
+                // The payloads that passed the ready check of the previous session end with its closed connection first,
+                // so that none of them is sent through the new one ahead of its handshake.
+                while (Volatile.Read(ref _readySends) != 0)
                 {
-                    Logger.LogDebug("Connecting to the gateway...");
-                }
-                else
-                {
-                    Logger.LogDebug("Retrying (attempt {Attempt}) connecting to the gateway...", attempt + 1);
+                    await Task.Delay(1, cts.Token).ConfigureAwait(false);
                 }
 
-                await Gateway.ConnectAsync(uri ?? new Uri(Discord.Gateway.DefaultUrl), stoppingToken).ConfigureAwait(false);
-                break;
+                await Gateway.ConnectAsync(uri ?? new Uri(Discord.Gateway.DefaultUrl), cts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException ex) when (!connectionToken.IsCancellationRequested)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "An exception occurred while connecting to the gateway.");
-                if (attempt++ < 6)
-                    delay *= 2;
-
-                Logger.LogInformation("Delaying the retry for {0}ms.", delay);
-                await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
+                throw new WebSocketClosedException(null, "The connection attempt timed out.", ex);
             }
         }
 
         Logger.LogInformation("Successfully connected.");
+        Interlocked.Exchange(ref _lastConnectedTicks, DateTimeOffset.UtcNow.UtcTicks);
 
         // Discord resets the rate-limit on reconnection
+        Interlocked.Increment(ref _connectionGeneration);
         RateLimiter.Reset();
 
-        await SetStateAsync(ShardState.Connected, stoppingToken).ConfigureAwait(false);
+        await SetStateAsync(ShardState.Connected, StoppingToken).ConfigureAwait(false);
     }
 
     private async Task InternalRunAsync(Uri? uri, CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        // The amount of connections in a row that ended before their session proved to be stable.
+        var failures = 0;
+        while (true)
         {
-            var stopHeartbeater = true;
-            await InternalConnectAsync(ResumeUri ?? uri, stoppingToken).ConfigureAwait(false);
+            stoppingToken.ThrowIfCancellationRequested();
+
+            if (failures != 0)
+            {
+                if (failures >= ResumeUriFailureLimit && ResumeUri != null)
+                {
+                    // The session is kept: the default gateway either resumes it or invalidates it.
+                    Logger.LogWarning("The resume gateway failed {0} times in a row, falling back to the default gateway.", failures);
+                    ResumeUri = null;
+                }
+
+                var reconnectDelay = GetReconnectDelay(failures);
+                Logger.LogInformation("Delaying the reconnect for {0}ms.", (int) reconnectDelay.TotalMilliseconds);
+                await Task.Delay(reconnectDelay, stoppingToken).ConfigureAwait(false);
+            }
+
+            var connectionCts = Cts.Linked(stoppingToken);
+            lock (_stateLock)
+            {
+                _connectionCts = connectionCts;
+                _reconnectResumes = null;
+            }
+
+            var connectionToken = connectionCts.Token;
+            var closeStatus = ResumableCloseStatus;
+            var isConnected = false;
+            var invalidatesSession = false;
+            var identifyDelay = TimeSpan.Zero;
+            var readyTimestamp = 0L;
+            Exception? exception = null;
             try
             {
-                var breakReceive = false;
+                await InternalConnectAsync(ResumeUri ?? uri, connectionToken).ConfigureAwait(false);
+                isConnected = true;
+
+                var isReady = false;
                 var resuming = false;
-                while (!stoppingToken.IsCancellationRequested && !breakReceive)
+                var breakReceive = false;
+                while (!breakReceive)
                 {
-                    var payload = await Gateway.ReceiveAsync(stoppingToken).ConfigureAwait(false);
+                    GatewayPayloadJsonModel payload;
+                    if (isReady)
+                    {
+                        payload = await Gateway.ReceiveAsync(connectionToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // Until the session is ready every payload is a part of the handshake and expected promptly.
+                        // A ready session is watched over by the heartbeater instead.
+                        connectionCts.CancelAfter(_handshakeTimeout);
+                        try
+                        {
+                            payload = await Gateway.ReceiveAsync(connectionToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            connectionCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                        }
+                    }
+
                     Logger.LogTrace("Received payload: {0}.", payload.Op != GatewayPayloadOperation.Dispatch ? payload.Op : payload.T);
                     switch (payload.Op)
                     {
                         case GatewayPayloadOperation.Dispatch:
                         {
-                            Sequence = payload.S;
+                            if (payload.S != null)
+                            {
+                                Sequence = payload.S;
+                            }
+
                             switch (payload.T)
                             {
                                 case "READY":
@@ -336,32 +550,34 @@ public class DefaultShard : IShard
                                     // LINQ is faster here as we avoid double ToType()ing (later in the dispatch handler).
                                     var d = (payload.D as IJsonObject)!;
                                     SessionId = (d["session_id"] as IJsonValue)?.ToType<string>();
-                                    var resumeGatewayUrl = (d["resume_gateway_url"] as IJsonValue)?.ToType<string>();
-                                    if (resumeGatewayUrl != null)
-                                    {
-                                        ResumeUri = new Uri(resumeGatewayUrl);
-                                    }
+                                    var resumeGatewayUrl = d.TryGetValue("resume_gateway_url", out var resumeGatewayUrlNode)
+                                        ? (resumeGatewayUrlNode as IJsonValue)?.ToType<string>()
+                                        : null;
+
+                                    ResumeUri = resumeGatewayUrl != null
+                                        ? new Uri(resumeGatewayUrl)
+                                        : null;
 
                                     Logger.LogTrace("Session ID: {SessionId}, Resume URI: {ResumeUri}.", SessionId, ResumeUri);
 
+                                    isReady = true;
+                                    readyTimestamp = Stopwatch.GetTimestamp();
+                                    Interlocked.Exchange(ref _lastReadyTicks, DateTimeOffset.UtcNow.UtcTicks);
                                     await SetStateAsync(ShardState.Ready, stoppingToken).ConfigureAwait(false);
 
-                                    try
-                                    {
-                                        await ApiClient.ShardCoordinator.OnShardReady(Id, SessionId!, stoppingToken).ConfigureAwait(false);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        Logger.LogError(ex, "An exception occurred while invoking {CoordinatorMethodName} on the coordinator.", nameof(IShardCoordinator.OnShardReady));
-                                    }
-
+                                    var sessionId = SessionId!;
+                                    await NotifyCoordinatorAsync(coordinator => coordinator.OnShardReady(Id, sessionId, stoppingToken), nameof(IShardCoordinator.OnShardReady)).ConfigureAwait(false);
                                     break;
                                 }
                                 case "RESUMED":
                                 {
+                                    isReady = true;
+                                    resuming = false;
+                                    readyTimestamp = Stopwatch.GetTimestamp();
+                                    Interlocked.Exchange(ref _lastReadyTicks, DateTimeOffset.UtcNow.UtcTicks);
+                                    _resumeCount++;
                                     await SetStateAsync(ShardState.Ready, stoppingToken).ConfigureAwait(false);
 
-                                    resuming = false;
                                     Logger.LogInformation("The gateway resumed the session.");
                                     break;
                                 }
@@ -374,7 +590,7 @@ public class DefaultShard : IShard
                         case GatewayPayloadOperation.Heartbeat:
                         {
                             Logger.LogDebug("The gateway requested a heartbeat.");
-                            await Heartbeater.HeartbeatAsync(stoppingToken).ConfigureAwait(false);
+                            await Heartbeater.HeartbeatAsync(connectionToken).ConfigureAwait(false);
                             break;
                         }
                         case GatewayPayloadOperation.Reconnect:
@@ -382,97 +598,57 @@ public class DefaultShard : IShard
                             Logger.LogInformation("The gateway requested a reconnect.");
                             await SetStateAsync(ShardState.Reconnecting, stoppingToken).ConfigureAwait(false);
 
-                            stopHeartbeater = false;
-                            try
-                            {
-                                Logger.LogDebug("Stopping the heartbeater due to a reconnect request.");
-                                await Heartbeater.StopAsync().ConfigureAwait(false);
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogError(ex, "An exception occurred while stopping the heartbeater.");
-                            }
-
-                            try
-                            {
-                                Logger.LogInformation("Closing the connection.");
-                                await Gateway.CloseAsync(4000, "Manual close after a requested reconnect.", default).ConfigureAwait(false);
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogError(ex, "An exception occurred while closing the gateway connection.");
-                            }
-
                             breakReceive = true;
                             break;
                         }
                         case GatewayPayloadOperation.InvalidSession:
                         {
+                            isReady = false;
+                            var isResumable = payload.D?.ToType<bool>() ?? false;
+                            if (isResumable && !resuming && SessionId != null)
+                            {
+                                // Resumed the same way as for a requested reconnect: over a new connection.
+                                Logger.LogInformation("The gateway invalidated the session (resumable), reconnecting to resume it...");
+                                await SetStateAsync(ShardState.Reconnecting, stoppingToken).ConfigureAwait(false);
+
+                                breakReceive = true;
+                                break;
+                            }
+
+                            // Discord asks to wait a random 1 to 5 seconds before identifying again.
+                            // The wait and the identify gate both happen off the connection, so a new one is used for the identify.
+                            identifyDelay = TimeSpan.FromMilliseconds(Random.Shared.Next(1000, 5001));
                             if (resuming)
                             {
-                                resuming = false;
-                                var delay = Random.Shared.Next(1000, 5001);
-                                Logger.LogInformation("The gateway did not resume the session, identifying in {0}ms...", delay);
-                                await SetStateAsync(ShardState.Identifying, stoppingToken).ConfigureAwait(false);
-
-                                await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
-                                await IdentifyAsync(stoppingToken).ConfigureAwait(false);
+                                Logger.LogInformation("The gateway did not resume the session, identifying in {0}ms...", (int) identifyDelay.TotalMilliseconds);
+                            }
+                            else if (SessionId == null)
+                            {
+                                Logger.LogWarning("Hit the identify rate-limit, retrying in {0}ms...", (int) identifyDelay.TotalMilliseconds);
                             }
                             else
                             {
-                                if (SessionId != null)
-                                {
-                                    await ApiClient.ShardCoordinator.OnShardSessionInvalidated(Id, SessionId, stoppingToken).ConfigureAwait(false);
-                                }
-
-                                var isResumable = payload.D!.ToType<bool>();
-                                if (isResumable)
-                                {
-                                    resuming = true;
-                                    Logger.LogInformation("The gateway invalidated the session (resumable), resuming...");
-                                    await SetStateAsync(ShardState.Resuming, stoppingToken).ConfigureAwait(false);
-                                    await ResumeAsync(stoppingToken).ConfigureAwait(false);
-                                }
-                                else
-                                {
-                                    if (State == ShardState.Identifying)
-                                    {
-                                        Logger.LogWarning("Hit the identify rate-limit, retrying...");
-                                    }
-                                    else
-                                    {
-                                        SessionId = null;
-                                        ResumeUri = null;
-                                        Logger.LogInformation("The gateway invalidated the session (not resumable), identifying...");
-                                        await SetStateAsync(ShardState.Identifying, stoppingToken).ConfigureAwait(false);
-                                    }
-
-                                    await IdentifyAsync(stoppingToken).ConfigureAwait(false);
-                                }
+                                Logger.LogInformation("The gateway invalidated the session (not resumable), identifying in {0}ms...", (int) identifyDelay.TotalMilliseconds);
                             }
 
+                            invalidatesSession = true;
+                            closeStatus = NormalCloseStatus;
+                            breakReceive = true;
                             break;
                         }
                         case GatewayPayloadOperation.Hello:
                         {
                             Logger.LogInformation("The gateway said hello.");
-                            try
-                            {
-                                var model = payload.D!.ToType<HelloJsonModel>()!;
-                                var interval = TimeSpan.FromMilliseconds(model.HeartbeatInterval);
-                                await Heartbeater.StartAsync(interval, stoppingToken).ConfigureAwait(false);
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.LogError(ex, "An exception occurred while starting the heartbeater.");
-                            }
+                            var model = payload.D!.ToType<HelloJsonModel>()!;
+                            var interval = TimeSpan.FromMilliseconds(model.HeartbeatInterval);
+                            await Heartbeater.StartAsync(interval, connectionToken).ConfigureAwait(false);
 
                             if (SessionId == null)
                             {
                                 await SetStateAsync(ShardState.Identifying, stoppingToken).ConfigureAwait(false);
 
                                 Logger.LogInformation("Identifying...");
-                                await IdentifyAsync(stoppingToken).ConfigureAwait(false);
+                                await IdentifyAsync(connectionToken).ConfigureAwait(false);
                             }
                             else
                             {
@@ -480,7 +656,7 @@ public class DefaultShard : IShard
 
                                 resuming = true;
                                 Logger.LogInformation("Resuming...");
-                                await ResumeAsync(stoppingToken).ConfigureAwait(false);
+                                await ResumeAsync(connectionToken).ConfigureAwait(false);
                             }
 
                             break;
@@ -508,31 +684,16 @@ public class DefaultShard : IShard
             }
             catch (WebSocketClosedException ex)
             {
+                exception = ex;
                 if (ex.CloseStatus != null)
                 {
+                    _lastCloseCode = ex.CloseStatus.Value;
                     var closeCode = (GatewayCloseCode) ex.CloseStatus.Value;
-                    if (closeCode.IsRecoverable())
-                    {
-                        if (closeCode == GatewayCloseCode.InvalidSequence)
-                        {
-                            // Can't happen with default Disqord components.
-                            SessionId = null;
-                        }
-
-                        Logger.LogWarning("The gateway was closed with code {0} and reason '{1}'.", closeCode, ex.CloseMessage);
-                    }
-                    else
+                    if (!closeCode.IsRecoverable())
                     {
                         if (closeCode == GatewayCloseCode.ShardingRequired)
                         {
-                            try
-                            {
-                                await ApiClient.ShardCoordinator.OnShardSetInvalidated(stoppingToken).ConfigureAwait(false);
-                            }
-                            catch (Exception exc)
-                            {
-                                Logger.LogError(exc, "An exception occurred while invoking {CoordinatorMethodName} on the coordinator.", nameof(IShardCoordinator.OnShardSetInvalidated));
-                            }
+                            await NotifyCoordinatorAsync(coordinator => coordinator.OnShardSetInvalidated(stoppingToken), nameof(IShardCoordinator.OnShardSetInvalidated)).ConfigureAwait(false);
 
                             if (ApiClient.ShardCoordinator.HasDynamicShardSets)
                             {
@@ -544,66 +705,129 @@ public class DefaultShard : IShard
                         Logger.LogCritical("The gateway was closed with code {0} indicating a non-recoverable connection - stopping.", closeCode);
                         throw;
                     }
+
+                    Logger.LogWarning("The gateway was closed with code {0} and reason '{1}'.", closeCode, ex.CloseMessage);
+
+                    // With these codes the session is gone, so a resume would only get it invalidated.
+                    invalidatesSession = closeCode is GatewayCloseCode.NotAuthenticated
+                        or GatewayCloseCode.InvalidSequence
+                        or GatewayCloseCode.SessionTimedOut;
                 }
-                else
+                else if (isConnected)
                 {
                     Logger.LogWarning(ex, "The gateway was closed with an exception.");
                 }
-
-                await OnDisconnected(ex, stoppingToken).ConfigureAwait(false);
+                else
+                {
+                    Logger.LogError(ex, "An exception occurred while connecting to the gateway.");
+                }
             }
-            catch (OperationCanceledException ex)
+            catch (OperationCanceledException ex) when (stoppingToken.IsCancellationRequested)
             {
+                exception = ex;
+                closeStatus = NormalCloseStatus;
                 Logger.LogInformation("The gateway run was cancelled.");
-
-                try
-                {
-                    await Gateway.CloseAsync(1000, null, default).ConfigureAwait(false);
-                    await OnDisconnected(ex, stoppingToken).ConfigureAwait(false);
-                }
-                catch (Exception exc)
-                {
-                    Logger.LogError(exc, "An exception occurred while closing the gateway connection after cancellation.");
-                }
-
                 throw;
+            }
+            catch (OperationCanceledException ex) when (connectionToken.IsCancellationRequested)
+            {
+                exception = ex;
+                bool? reconnectResumes;
+                lock (_stateLock)
+                {
+                    reconnectResumes = _reconnectResumes;
+                }
+
+                if (reconnectResumes == null)
+                {
+                    Logger.LogWarning("The gateway did not continue the handshake in time, reconnecting...");
+                }
+                else
+                {
+                    Logger.LogInformation("Reconnecting as requested.");
+                }
             }
             catch (Exception ex)
             {
-                Logger.LogCritical(ex, "An exception occurred while receiving a payload. Stopping the connection.");
-                try
-                {
-                    await Gateway.CloseAsync(1000, null, default).ConfigureAwait(false);
-                    await OnDisconnected(ex, stoppingToken).ConfigureAwait(false);
-                }
-                catch (Exception exc)
-                {
-                    Logger.LogError(exc, "An exception occurred while closing the gateway connection after cancellation.");
-                }
+                exception = ex;
+                Logger.LogError(ex, "An exception occurred in the gateway connection. Reconnecting...");
 
-                throw;
+                // A resume replays the payloads the session missed. If that is what keeps failing,
+                // only a new session gets the shard past it.
+                invalidatesSession = failures != 0;
             }
             finally
             {
-                await SetStateAsync(ShardState.Disconnected, stoppingToken).ConfigureAwait(false);
-
-                if (stopHeartbeater)
+                lock (_stateLock)
                 {
-                    try
+                    _connectionCts = null;
+
+                    // A new session that was requested while the connection lasted is given, whatever ended the connection.
+                    if (_reconnectResumes == false)
                     {
-                        Logger.LogDebug("Stopping the heartbeater due to connection end.");
-                        await Heartbeater.StopAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogError(ex, "An exception occurred while stopping the heartbeater.");
+                        invalidatesSession = true;
                     }
                 }
+
+                // The heartbeater goes first: it sends through the connection that is closed next.
+                try
+                {
+                    await Heartbeater.StopAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "An exception occurred while stopping the heartbeater.");
+                }
+
+                try
+                {
+                    // A session that is given up on is not left for Discord to keep around.
+                    await Gateway.CloseAsync(invalidatesSession ? NormalCloseStatus : closeStatus, null, default).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "An exception occurred while closing the gateway connection.");
+                }
+
+                connectionCts.Dispose();
+                await ReleaseIdentifySlotAsync().ConfigureAwait(false);
+
+                if (isConnected)
+                {
+                    var disconnectException = exception;
+                    var sessionId = SessionId;
+                    await NotifyCoordinatorAsync(coordinator => coordinator.OnShardDisconnected(Id, disconnectException, sessionId, stoppingToken), nameof(IShardCoordinator.OnShardDisconnected)).ConfigureAwait(false);
+                }
+
+                if (invalidatesSession)
+                {
+                    await InvalidateSessionAsync(stoppingToken).ConfigureAwait(false);
+                }
+
+                await SetStateAsync(ShardState.Disconnected, stoppingToken).ConfigureAwait(false);
+            }
+
+            failures = readyTimestamp != 0 && Stopwatch.GetElapsedTime(readyTimestamp) >= HealthyDuration
+                ? 0
+                : failures + 1;
+
+            if (identifyDelay != TimeSpan.Zero)
+            {
+                await Task.Delay(identifyDelay, stoppingToken).ConfigureAwait(false);
             }
         }
+    }
 
-        SessionId = null;
-        ResumeUri = null;
+    private TimeSpan GetReconnectDelay(int failures)
+    {
+        // Doubles from one second up to the maximum. The jitter keeps shards that failed together from retrying together.
+        var delay = TimeSpan.FromSeconds(Math.Pow(2, Math.Min(failures - 1, 30)));
+        if (delay > _maximumReconnectDelay)
+        {
+            delay = _maximumReconnectDelay;
+        }
+
+        return delay * (0.5 + Random.Shared.NextDouble() / 2);
     }
 
     private async ValueTask SetStateAsync(ShardState newState, CancellationToken stoppingToken)
@@ -642,21 +866,57 @@ public class DefaultShard : IShard
         }
     }
 
-    private async ValueTask OnDisconnected(Exception? ex, CancellationToken stoppingToken)
+    /// <summary>
+    ///     Invokes a coordinator callback the shard must not fail because of.
+    /// </summary>
+    private async ValueTask NotifyCoordinatorAsync(Func<IShardCoordinator, ValueTask> callback, string methodName)
     {
         try
         {
-            await ApiClient.ShardCoordinator.OnShardDisconnected(Id, ex, SessionId, stoppingToken).ConfigureAwait(false);
+            await callback(ApiClient.ShardCoordinator).ConfigureAwait(false);
         }
-        catch (Exception exc)
+        catch (OperationCanceledException)
+        { }
+        catch (Exception ex)
         {
-            Logger.LogError(exc, "An exception occurred while invoking {CoordinatorMethodName} on the coordinator.", nameof(IShardCoordinator.OnShardSetInvalidated));
+            Logger.LogError(ex, "An exception occurred while invoking {CoordinatorMethodName} on the coordinator.", methodName);
         }
     }
 
-    private async ValueTask IdentifyAsync(CancellationToken stoppingToken)
+    private async ValueTask InvalidateSessionAsync(CancellationToken stoppingToken)
     {
-        await ApiClient.ShardCoordinator.WaitToIdentifyShardAsync(Id, stoppingToken).ConfigureAwait(false);
+        var sessionId = SessionId;
+        SessionId = null;
+        ResumeUri = null;
+        Sequence = null;
+        if (sessionId != null)
+        {
+            await NotifyCoordinatorAsync(coordinator => coordinator.OnShardSessionInvalidated(Id, sessionId, stoppingToken), nameof(IShardCoordinator.OnShardSessionInvalidated)).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask AcquireIdentifySlotAsync(CancellationToken cancellationToken)
+    {
+        if (_holdsIdentifySlot)
+            return;
+
+        await ApiClient.ShardCoordinator.WaitToIdentifyShardAsync(Id, cancellationToken).ConfigureAwait(false);
+        _holdsIdentifySlot = true;
+    }
+
+    private ValueTask ReleaseIdentifySlotAsync()
+    {
+        if (!_holdsIdentifySlot)
+            return default;
+
+        // Also reported when the identify did not get sent, as that is what gives the slot back.
+        _holdsIdentifySlot = false;
+        return NotifyCoordinatorAsync(coordinator => coordinator.OnShardIdentifySent(Id, StoppingToken), nameof(IShardCoordinator.OnShardIdentifySent));
+    }
+
+    private async ValueTask IdentifyAsync(CancellationToken cancellationToken)
+    {
+        await AcquireIdentifySlotAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await SendAsync(new GatewayPayloadJsonModel
@@ -687,15 +947,15 @@ public class DefaultShard : IShard
                         : Optional<int[]>.Empty,
                     Presence = Optional.FromNullable(Presence)
                 }
-            }, stoppingToken).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            await ApiClient.ShardCoordinator.OnShardIdentifySent(Id, stoppingToken).ConfigureAwait(false);
+            await ReleaseIdentifySlotAsync().ConfigureAwait(false);
         }
     }
 
-    private Task ResumeAsync(CancellationToken stoppingToken)
+    private Task ResumeAsync(CancellationToken cancellationToken)
     {
         return SendAsync(new GatewayPayloadJsonModel
         {
@@ -706,7 +966,14 @@ public class DefaultShard : IShard
                 SessionId = SessionId!,
                 Seq = Sequence
             }
-        }, stoppingToken);
+        }, cancellationToken);
+    }
+
+    private static DateTimeOffset? ToDateTimeOffset(long ticks)
+    {
+        return ticks != NoTicks
+            ? new DateTimeOffset(ticks, TimeSpan.Zero)
+            : null;
     }
 
     /// <inheritdoc/>

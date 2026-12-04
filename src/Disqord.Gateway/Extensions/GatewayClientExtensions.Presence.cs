@@ -56,7 +56,8 @@ public static partial class GatewayClientExtensions
         if (activities.HasValue)
             presence.Activities = activities.Value?.Select(x => x.ToModel()).ToArray() ?? Array.Empty<ActivityJsonModel>();
 
-        if (shard.State == ShardState.Disconnected)
+        // Without a session the presence is sent with the next identify.
+        if (shard.State == ShardState.Disconnected && shard.SessionId == null)
             return Task.CompletedTask;
 
         var payload = new GatewayPayloadJsonModel

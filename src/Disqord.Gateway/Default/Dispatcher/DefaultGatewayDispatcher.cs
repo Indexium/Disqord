@@ -75,6 +75,8 @@ public partial class DefaultGatewayDispatcher : IGatewayDispatcher
 
     public ReadyEventDelayMode ReadyEventDelayMode { get; }
 
+    public TimeSpan ReadyEventDelayTimeout { get; }
+
     public DispatchHandler this[string name]
     {
         get => _handlers[name];
@@ -97,6 +99,7 @@ public partial class DefaultGatewayDispatcher : IGatewayDispatcher
     {
         var configuration = options.Value;
         ReadyEventDelayMode = configuration.ReadyEventDelayMode;
+        ReadyEventDelayTimeout = configuration.ReadyEventDelayTimeout;
 
         Logger = logger;
 

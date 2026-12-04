@@ -235,10 +235,18 @@ public class DefaultGatewayRateLimiter : IGatewayRateLimiter
 
         private async Task ResetAsync(CancellationToken cancellationToken)
         {
-            await Task.Delay(_resetDelay, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(_resetDelay, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
             lock (this)
             {
-                if (!_isResetting)
+                if (!_isResetting || cancellationToken.IsCancellationRequested)
                     return;
 
                 var releaseCount = _limit - _semaphore.CurrentCount;

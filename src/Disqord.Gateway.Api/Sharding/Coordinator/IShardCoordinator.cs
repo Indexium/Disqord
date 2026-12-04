@@ -52,7 +52,9 @@ public interface IShardCoordinator : ILogging
     ValueTask WaitToIdentifyShardAsync(ShardId shardId, CancellationToken stoppingToken);
 
     /// <summary>
-    ///     Invoked after the shard with the given ID sends an identify payload.
+    ///     Invoked after the shard with the given ID sends an identify payload,
+    ///     or gives up the turn it got from <see cref="WaitToIdentifyShardAsync"/> without sending one,
+    ///     e.g. because the connection failed.
     /// </summary>
     /// <remarks>
     ///     Ensure this method does not take a long time to complete

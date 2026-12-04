@@ -1,8 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Disqord.Serialization.Json;
@@ -44,6 +42,7 @@ public class DefaultGatewayApiClient : IGatewayApiClient
     public AsynchronousEvent<GatewayDispatchReceivedEventArgs> DispatchReceivedEvent { get; }
 
     private IThreadSafeDictionary<ShardId, IShard>? _shards;
+    private Uri? _gatewayUri;
 
     public DefaultGatewayApiClient(
         IOptions<DefaultGatewayApiClientConfiguration> options,
@@ -66,13 +65,15 @@ public class DefaultGatewayApiClient : IGatewayApiClient
         StoppingToken = stoppingToken;
 
         var shardSetAttempt = 0;
-        while (!stoppingToken.IsCancellationRequested)
+        while (true)
         {
+            stoppingToken.ThrowIfCancellationRequested();
+
             if (shardSetAttempt != 0)
             {
                 if (shardSetAttempt > 1)
                 {
-                    Throw.InvalidOperationException($"The shard set was invalid {shardSetAttempt + 1} times in a row. "
+                    Throw.InvalidOperationException($"The shard set was invalid {shardSetAttempt} times in a row. "
                         + "Validate the shard set provider logic.");
                 }
 
@@ -81,15 +82,16 @@ public class DefaultGatewayApiClient : IGatewayApiClient
 
             var shardQueues = await InitializeShards(stoppingToken).ConfigureAwait(false);
             var shards = _shards!.Values;
+            var uri = initialUri ?? _gatewayUri;
             Logger.LogInformation("Running {ShardCount} shards with indices: {ShardIndices}...", shards.Length, shards.Select(shard => shard.Id.Index));
+            var runTasks = new List<Task>(shards.Length);
             var linkedCts = Cts.Linked(stoppingToken);
-            var runTasks = new Task[shards.Length];
-            var runTaskIndex = 0;
             try
             {
+                var linkedCancellationToken = linkedCts.Token;
+                var isShardSetInvalid = false;
                 var shardBucket = new List<IShard>();
-                var reset = false;
-                while (!stoppingToken.IsCancellationRequested)
+                while (true)
                 {
                     shardBucket.Clear();
                     for (var i = 0; i < shardQueues.Length; i++)
@@ -103,83 +105,52 @@ public class DefaultGatewayApiClient : IGatewayApiClient
                     if (shardBucket.Count == 0)
                         break;
 
-                    var bucketTasks = new Task<Task?>[shardBucket.Count];
+                    var readyTasks = new Task[shardBucket.Count];
                     for (var i = 0; i < shardBucket.Count; i++)
                     {
                         var shard = shardBucket[i];
-                        var linkedCancellationToken = linkedCts.Token;
-                        bucketTasks[i] = Task.Run(async () =>
-                        {
-                            var readyTask = shard.WaitForReadyAsync(linkedCancellationToken);
-                            var runTask = shard.RunAsync(initialUri, linkedCancellationToken);
-                            var completedTask = await Task.WhenAny(readyTask, runTask).ConfigureAwait(false);
-                            if (completedTask == runTask)
-                            {
-                                if (runTask.Exception == null)
-                                    return null;
-
-                                Debug.Assert(runTask.Exception.InnerException != null);
-
-                                if (!ShardCoordinator.HasDynamicShardSets
-                                    || runTask.Exception.InnerException is not WebSocketClosedException webSocketClosedException
-                                    || webSocketClosedException.CloseStatus == null
-                                    || (GatewayCloseCode) webSocketClosedException.CloseStatus.Value != GatewayCloseCode.ShardingRequired)
-                                {
-                                    // Ignore all but a sharding required close code
-                                    // when the coordinator has dynamic shard sets.
-                                    ExceptionDispatchInfo.Capture(runTask.Exception).Throw();
-                                }
-
-                                return null;
-                            }
-
-                            return runTask;
-                        }, stoppingToken);
+                        readyTasks[i] = shard.WaitForReadyAsync(linkedCancellationToken);
+                        runTasks.Add(Task.Run(() => shard.RunAsync(uri, linkedCancellationToken)));
                     }
 
-                    await Task.WhenAll(bucketTasks).ConfigureAwait(false);
-                    List<Exception>? exceptions = null;
-                    foreach (var bucketTask in bucketTasks)
-                    {
-                        if (bucketTask.Exception != null)
-                            (exceptions ??= new()).Add(bucketTask.Exception);
-                    }
+                    // The next bucket starts once this one is ready, unless any of the shards started so far stops first.
+                    var readyTask = Task.WhenAll(readyTasks);
+                    var stoppedTask = Task.WhenAny(runTasks);
+                    await Task.WhenAny(readyTask, stoppedTask).ConfigureAwait(false);
+                    if (readyTask.IsCompletedSuccessfully)
+                        continue;
 
-                    if (exceptions != null)
-                    {
-                        linkedCts.Cancel();
-                        throw new AggregateException(exceptions);
-                    }
-
-                    foreach (var bucketTask in bucketTasks)
-                    {
-                        if (bucketTask.Result == null)
-                        {
-                            reset = true;
-                            break;
-                        }
-
-                        runTasks[runTaskIndex++] = bucketTask.Result;
-                    }
-
-                    if (reset)
-                        break;
+                    // A shard that stops also fails its ready task, possibly ahead of its run task.
+                    await ThrowUnlessShardSetInvalidAsync(await stoppedTask.ConfigureAwait(false), stoppingToken).ConfigureAwait(false);
+                    isShardSetInvalid = true;
+                    break;
                 }
 
-                if (reset)
+                if (!isShardSetInvalid)
                 {
-                    linkedCts.Cancel();
-                    shardSetAttempt++;
-                    continue;
+                    shardSetAttempt = 0;
+
+                    // The shards keep themselves connected, so one that stops did so for good.
+                    // Its siblings are stopped with it rather than left running an incomplete set.
+                    var stoppedTask = await Task.WhenAny(runTasks).ConfigureAwait(false);
+                    await ThrowUnlessShardSetInvalidAsync(stoppedTask, stoppingToken).ConfigureAwait(false);
                 }
 
-                shardSetAttempt = 0;
-                await Task.WhenAll(runTasks).ConfigureAwait(false);
+                shardSetAttempt++;
             }
             finally
             {
-                await Task.WhenAll(runTasks.Take(runTaskIndex)).ConfigureAwait(false);
+                linkedCts.Cancel();
+                try
+                {
+                    await Task.WhenAll(runTasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The outcome that matters was already handled above.
+                }
 
+                linkedCts.Dispose();
                 foreach (var shard in shards)
                 {
                     try
@@ -193,6 +164,27 @@ public class DefaultGatewayApiClient : IGatewayApiClient
                 }
             }
         }
+    }
+
+    /// <summary>
+    ///     Returns if the shard stopped because the gateway demands a different shard set, which the coordinator can provide.
+    ///     Throws for every other reason the shard stopped for.
+    /// </summary>
+    private async Task ThrowUnlessShardSetInvalidAsync(Task runTask, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await runTask.ConfigureAwait(false);
+        }
+        catch (WebSocketClosedException ex) when (ShardCoordinator.HasDynamicShardSets
+            && ex.CloseStatus == (int) GatewayCloseCode.ShardingRequired
+            && !stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        stoppingToken.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("A shard stopped running without a reason.");
     }
 
     protected async ValueTask<List<IShard>.Enumerator[]> InitializeShards(CancellationToken stoppingToken)
@@ -219,6 +211,7 @@ public class DefaultGatewayApiClient : IGatewayApiClient
         }
 
         _shards = ThreadSafeDictionary.ConcurrentDictionary.Create(shards);
+        _gatewayUri = shardSet.GatewayUri;
         return shardQueues;
     }
 }
