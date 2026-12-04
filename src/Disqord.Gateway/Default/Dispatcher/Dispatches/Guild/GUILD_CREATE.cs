@@ -5,6 +5,7 @@ using Disqord.Gateway.Api.Models;
 using Disqord.Models;
 using Disqord.Serialization.Json;
 using Microsoft.Extensions.Logging;
+using Qommon.Collections.ThreadSafe;
 
 namespace Disqord.Gateway.Default.Dispatcher;
 
@@ -97,16 +98,28 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
 
         guild ??= new TransientGatewayGuild(Client, model);
 
-        if (CacheProvider.TryGetUsers(out var userCache) && CacheProvider.TryGetMembers(model.Id, out var memberCache))
+        if (CacheProvider.TryGetUsers(out var userCache) && CacheProvider.Supports<CachedMember>())
         {
+            IThreadSafeDictionary<Snowflake, CachedMember>? memberCache = null;
             foreach (var memberModel in model.Members.SafelyDeserializeItems<MemberJsonModel>(Logger))
+            {
+                memberCache ??= CacheProvider.TryGetMembers(model.Id, out var c) ? c : null;
+                if (memberCache == null)
+                    break;
+
                 Dispatcher.GetOrAddMember(userCache, memberCache, model.Id, memberModel);
+            }
         }
 
-        if (CacheProvider.TryGetChannels(model.Id, out var channelCache))
+        if (CacheProvider.Supports<CachedGuildChannel>())
         {
+            IThreadSafeDictionary<Snowflake, CachedGuildChannel>? channelCache = null;
             foreach (var channelModel in model.Channels.SafelyDeserializeItems<ChannelJsonModel>(Logger))
             {
+                channelCache ??= CacheProvider.TryGetChannels(model.Id, out var c) ? c : null;
+                if (channelCache == null)
+                    break;
+
                 if (isPending)
                 {
                     channelModel.GuildId = model.Id;
@@ -122,6 +135,10 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
 
             foreach (var threadModel in model.Threads.SafelyDeserializeItems<ChannelJsonModel>(Logger))
             {
+                channelCache ??= CacheProvider.TryGetChannels(model.Id, out var c) ? c : null;
+                if (channelCache == null)
+                    break;
+
                 if (isPending)
                 {
                     threadModel.GuildId = model.Id;
@@ -142,7 +159,7 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
             }
         }
 
-        if (CacheProvider.TryGetRoles(model.Id, out var roleCache))
+        if (model.Roles.Length != 0 && CacheProvider.TryGetRoles(model.Id, out var roleCache))
         {
             foreach (var roleModel in model.Roles)
             {
@@ -159,10 +176,15 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
             }
         }
 
-        if (CacheProvider.TryGetVoiceStates(model.Id, out var voiceStateCache))
+        if (CacheProvider.Supports<CachedVoiceState>())
         {
+            IThreadSafeDictionary<Snowflake, CachedVoiceState>? voiceStateCache = null;
             foreach (var voiceStateModel in model.VoiceStates.SafelyDeserializeItems<VoiceStateJsonModel>(Logger))
             {
+                voiceStateCache ??= CacheProvider.TryGetVoiceStates(model.Id, out var c) ? c : null;
+                if (voiceStateCache == null)
+                    break;
+
                 if (isPending)
                 {
                     var voiceState = new CachedVoiceState(Client, model.Id, voiceStateModel);
@@ -176,10 +198,15 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
             }
         }
 
-        if (CacheProvider.TryGetPresences(model.Id, out var presenceCache))
+        if (CacheProvider.Supports<CachedPresence>())
         {
+            IThreadSafeDictionary<Snowflake, CachedPresence>? presenceCache = null;
             foreach (var presenceModel in model.Presences.SafelyDeserializeItems<PresenceJsonModel>(Logger))
             {
+                presenceCache ??= CacheProvider.TryGetPresences(model.Id, out var c) ? c : null;
+                if (presenceCache == null)
+                    break;
+
                 if (isPending)
                 {
                     var presence = new CachedPresence(Client, presenceModel);
@@ -193,10 +220,15 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
             }
         }
 
-        if (CacheProvider.TryGetStages(model.Id, out var stageCache))
+        if (CacheProvider.Supports<CachedStage>())
         {
+            IThreadSafeDictionary<Snowflake, CachedStage>? stageCache = null;
             foreach (var stageModel in model.StageInstances.SafelyDeserializeItems<StageInstanceJsonModel>(Logger))
             {
+                stageCache ??= CacheProvider.TryGetStages(model.Id, out var c) ? c : null;
+                if (stageCache == null)
+                    break;
+
                 if (isPending)
                 {
                     var stage = new CachedStage(Client, stageModel);
@@ -210,10 +242,15 @@ public class GuildCreateDispatchHandler : DispatchHandler<GatewayGuildJsonModel,
             }
         }
 
-        if (CacheProvider.TryGetGuildEvents(model.Id, out var guildEventsCache))
+        if (CacheProvider.Supports<CachedGuildEvent>())
         {
+            IThreadSafeDictionary<Snowflake, CachedGuildEvent>? guildEventsCache = null;
             foreach (var guildEventModel in model.GuildScheduledEvents.SafelyDeserializeItems<GuildScheduledEventJsonModel>(Logger))
             {
+                guildEventsCache ??= CacheProvider.TryGetGuildEvents(model.Id, out var c) ? c : null;
+                if (guildEventsCache == null)
+                    break;
+
                 if (isPending)
                 {
                     var guildEvent = new CachedGuildEvent(Client, guildEventModel);

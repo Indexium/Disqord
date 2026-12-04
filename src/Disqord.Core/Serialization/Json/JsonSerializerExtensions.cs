@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.IO;
+using Disqord.Serialization.Json.Default;
 
 namespace Disqord.Serialization.Json;
 
@@ -18,7 +19,12 @@ public static class JsonSerializerExtensions
     /// </returns>
     public static Memory<byte> Serialize(this IJsonSerializer serializer, object obj, JsonSerializationOptions? options = null)
     {
-        using (var memoryStream = new MemoryStream())
+        if (serializer is DefaultJsonSerializer defaultSerializer)
+        {
+            return defaultSerializer.SerializeToMemory(obj, options);
+        }
+
+        using (var memoryStream = new MemoryStream(256))
         {
             serializer.Serialize(memoryStream, obj, options);
             memoryStream.TryGetBuffer(out var buffer);

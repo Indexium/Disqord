@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Disqord.Models;
 using Qommon;
 
@@ -10,37 +9,29 @@ internal sealed class ModalComponentConverter : PolymorphicJsonConverter<ModalBa
 {
     public override ModalBaseComponentJsonModel? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var node = JsonSerializer.Deserialize<JsonNode>(ref reader, options);
-        if (node == null)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
             Throw.InvalidOperationException("Invalid component node.");
         }
 
-        var type = node["type"];
-        if (type == null)
+        if (!JsonUtilities.TryReadTopLevelInt32Property(ref reader, "type"u8, out var rawType))
         {
             Throw.InvalidOperationException("Missing component type.");
         }
 
-        var componentType = GetComponentJsonModelType(type.Deserialize<ComponentType>(options));
-        var deserializeOptions = componentType == typeof(ModalBaseComponentJsonModel) ? OptionsWithoutSelf : options;
-        return (ModalBaseComponentJsonModel?) node.Deserialize(componentType, deserializeOptions);
-    }
-
-    private static Type GetComponentJsonModelType(ComponentType componentType)
-    {
-        return componentType switch
+        return (ComponentType) rawType switch
         {
-            ComponentType.Row => typeof(ModalRowComponentJsonModel),
-            ComponentType.StringSelection or (>= ComponentType.UserSelection and <= ComponentType.ChannelSelection) => typeof(ModalSelectionComponentJsonModel),
-            ComponentType.TextInput => typeof(ModalTextInputComponentJsonModel),
-            ComponentType.TextDisplay => typeof(ModalTextDisplayComponentJsonModel),
-            ComponentType.Label => typeof(ModalLabelComponentJsonModel),
-            ComponentType.FileUpload => typeof(ModalFileUploadComponentJsonModel),
-            ComponentType.RadioGroup => typeof(ModalRadioGroupComponentJsonModel),
-            ComponentType.CheckboxGroup => typeof(ModalCheckboxGroupComponentJsonModel),
-            ComponentType.Checkbox => typeof(ModalCheckboxComponentJsonModel),
-            _ => typeof(ModalBaseComponentJsonModel)
+            ComponentType.Row => JsonSerializer.Deserialize<ModalRowComponentJsonModel>(ref reader, options),
+            ComponentType.StringSelection or (>= ComponentType.UserSelection and <= ComponentType.ChannelSelection)
+                => JsonSerializer.Deserialize<ModalSelectionComponentJsonModel>(ref reader, options),
+            ComponentType.TextInput => JsonSerializer.Deserialize<ModalTextInputComponentJsonModel>(ref reader, options),
+            ComponentType.TextDisplay => JsonSerializer.Deserialize<ModalTextDisplayComponentJsonModel>(ref reader, options),
+            ComponentType.Label => JsonSerializer.Deserialize<ModalLabelComponentJsonModel>(ref reader, options),
+            ComponentType.FileUpload => JsonSerializer.Deserialize<ModalFileUploadComponentJsonModel>(ref reader, options),
+            ComponentType.RadioGroup => JsonSerializer.Deserialize<ModalRadioGroupComponentJsonModel>(ref reader, options),
+            ComponentType.CheckboxGroup => JsonSerializer.Deserialize<ModalCheckboxGroupComponentJsonModel>(ref reader, options),
+            ComponentType.Checkbox => JsonSerializer.Deserialize<ModalCheckboxComponentJsonModel>(ref reader, options),
+            _ => JsonSerializer.Deserialize<ModalBaseComponentJsonModel>(ref reader, OptionsWithoutSelf)
         };
     }
 

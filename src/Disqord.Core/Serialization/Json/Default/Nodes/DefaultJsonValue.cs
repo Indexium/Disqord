@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -6,7 +7,6 @@ namespace Disqord.Serialization.Json.Default;
 
 /// <summary>
 ///     Represents a default JSON value node.
-///     Wraps a <see cref="JsonValue"/>.
 /// </summary>
 [DebuggerDisplay($"{nameof(DebuggerDisplay)}")]
 internal sealed class DefaultJsonValue : DefaultJsonNode, IJsonValue
@@ -15,11 +15,19 @@ internal sealed class DefaultJsonValue : DefaultJsonNode, IJsonValue
         : base(value, options)
     { }
 
-    private string DebuggerDisplay => Node.ToJsonString(Options);
+    internal DefaultJsonValue(JsonElement element, JsonSerializerOptions options)
+        : base(element, options)
+    { }
+
+    internal DefaultJsonValue(ReadOnlyMemory<byte> rawBytes, JsonSerializerOptions options)
+        : base(rawBytes, options)
+    { }
+
+    private string DebuggerDisplay => ToJsonString(JsonFormatting.None);
 
     /// <inheritdoc/>
     public override string? ToString()
     {
-        return Node.ToJsonString(Options);
+        return ToJsonString(JsonFormatting.None);
     }
 }

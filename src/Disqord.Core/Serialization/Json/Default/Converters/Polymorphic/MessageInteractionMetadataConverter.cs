@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Disqord.Models;
 using Qommon;
 
@@ -10,31 +9,22 @@ internal sealed class MessageInteractionMetadataConverter : PolymorphicJsonConve
 {
     public override MessageInteractionMetadataJsonModel? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var node = JsonSerializer.Deserialize<JsonNode>(ref reader, options);
-        if (node == null)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
             Throw.InvalidOperationException("Invalid interaction metadata node.");
         }
 
-        var type = node["type"];
-        if (type == null)
+        if (!JsonUtilities.TryReadTopLevelInt32Property(ref reader, "type"u8, out var rawType))
         {
             Throw.InvalidOperationException("Missing interaction type.");
         }
 
-        var metadataType = GetMetadataJsonModelType(type.Deserialize<InteractionType>(options));
-        var deserializeOptions = metadataType == typeof(MessageInteractionMetadataJsonModel) ? OptionsWithoutSelf : options;
-        return (MessageInteractionMetadataJsonModel?) node.Deserialize(metadataType, deserializeOptions);
-    }
-
-    private static Type GetMetadataJsonModelType(InteractionType interactionType)
-    {
-        return interactionType switch
+        return (InteractionType) rawType switch
         {
-            InteractionType.ApplicationCommand => typeof(MessageApplicationCommandInteractionMetadataJsonModel),
-            InteractionType.MessageComponent => typeof(MessageComponentInteractionMetadataJsonModel),
-            InteractionType.ModalSubmit => typeof(MessageModalSubmitInteractionMetadataJsonModel),
-            _ => typeof(MessageInteractionMetadataJsonModel)
+            InteractionType.ApplicationCommand => JsonSerializer.Deserialize<MessageApplicationCommandInteractionMetadataJsonModel>(ref reader, options),
+            InteractionType.MessageComponent => JsonSerializer.Deserialize<MessageComponentInteractionMetadataJsonModel>(ref reader, options),
+            InteractionType.ModalSubmit => JsonSerializer.Deserialize<MessageModalSubmitInteractionMetadataJsonModel>(ref reader, options),
+            _ => JsonSerializer.Deserialize<MessageInteractionMetadataJsonModel>(ref reader, OptionsWithoutSelf)
         };
     }
 

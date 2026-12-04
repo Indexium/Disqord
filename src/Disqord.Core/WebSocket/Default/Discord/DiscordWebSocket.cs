@@ -14,7 +14,9 @@ namespace Disqord.WebSocket.Default.Discord
 {
     internal sealed class DiscordWebSocket : IAsyncDisposable
     {
-        public const int ReceiveBufferSize = 8192;
+        public const int ReceiveBufferSize = 32768;
+
+        private const int MaxRetainedStreamCapacity = 4 * 1024 * 1024;
 
         private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
 
@@ -29,10 +31,8 @@ namespace Disqord.WebSocket.Default.Discord
 
         private readonly SemaphoreSlim _receiveSemaphore;
         private readonly MemoryStream _receiveStream;
+        private readonly MemoryStream? _decompressedStream;
         private Stream? _receiveZLibStream;
-
-        // Used to ensure the ZLib suffix was read after deserialization.
-        private bool _wasLastPayloadZLib;
 
         private bool _isDisposed;
 
@@ -49,6 +49,10 @@ namespace Disqord.WebSocket.Default.Discord
 
             _receiveSemaphore = new SemaphoreSlim(1, 1);
             _receiveStream = new MemoryStream(ReceiveBufferSize * 2);
+            if (_supportsZLib)
+            {
+                _decompressedStream = new MemoryStream(ReceiveBufferSize * 2);
+            }
         }
 
         private void ThrowIfDisposed()
@@ -79,7 +83,6 @@ namespace Disqord.WebSocket.Default.Discord
                 _connection = null;
                 if (_supportsZLib)
                 {
-                    _wasLastPayloadZLib = false;
                     _receiveZLibStream?.Dispose();
                     _receiveZLibStream = new ZLibStream(_receiveStream, CompressionMode.Decompress, true);
                 }
@@ -149,15 +152,13 @@ namespace Disqord.WebSocket.Default.Discord
                 var webSocket = connection.WebSocket;
                 var receiveBuffer = connection.ReceiveBuffer;
 
-                // Ensures that the receive stream is fully read and the underlying DeflateStream acknowledges the ZLib suffix.
-                if (_supportsZLib && _wasLastPayloadZLib && _receiveStream.Position != _receiveStream.Length)
-                {
-                    // We just need the inflater to read further so that it picks up the suffix and knows it's done.
-                    _ = _receiveZLibStream!.Read(Array.Empty<byte>());
-                }
-
                 _receiveStream.Position = 0;
                 _receiveStream.SetLength(0);
+                if (_receiveStream.Capacity > MaxRetainedStreamCapacity)
+                {
+                    _receiveStream.Capacity = ReceiveBufferSize * 2;
+                }
+
                 do
                 {
                     // See Connection.LimboCts for more info on cancellation.
@@ -196,7 +197,6 @@ namespace Disqord.WebSocket.Default.Discord
 
                     if (result.MessageType != WebSocketMessageType.Binary)
                     {
-                        _wasLastPayloadZLib = false;
                         _receiveStream.Position = 0;
                         return _receiveStream;
                     }
@@ -207,9 +207,23 @@ namespace Disqord.WebSocket.Default.Discord
                     if (streamBuffer.Count < 4 || BinaryPrimitives.ReadUInt32BigEndian(streamBuffer[^4..]) != 0x0000FFFF)
                         continue;
 
-                    _wasLastPayloadZLib = true;
                     _receiveStream.Position = 0;
-                    return _receiveZLibStream!;
+                    var decompressedStream = _decompressedStream!;
+                    decompressedStream.Position = 0;
+                    decompressedStream.SetLength(0);
+                    if (decompressedStream.Capacity > MaxRetainedStreamCapacity)
+                    {
+                        decompressedStream.Capacity = ReceiveBufferSize * 2;
+                    }
+
+                    int bytesRead;
+                    while ((bytesRead = _receiveZLibStream!.Read(receiveBuffer, 0, receiveBuffer.Length)) > 0)
+                    {
+                        decompressedStream.Write(receiveBuffer, 0, bytesRead);
+                    }
+
+                    decompressedStream.Position = 0;
+                    return decompressedStream;
                 }
                 while (!cancellationToken.IsCancellationRequested);
 
@@ -278,6 +292,7 @@ namespace Disqord.WebSocket.Default.Discord
 
                 _isDisposed = true;
                 _receiveZLibStream?.Dispose();
+                _decompressedStream?.Dispose();
                 _receiveStream.Dispose();
                 _connection?.Dispose();
                 _connection = null;

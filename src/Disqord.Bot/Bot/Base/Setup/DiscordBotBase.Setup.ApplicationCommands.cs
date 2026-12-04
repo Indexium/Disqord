@@ -24,7 +24,7 @@ public abstract partial class DiscordBotBase
     /// <summary>
     ///     Gets or sets the slash command name regex used to validate name transformations.
     /// </summary>
-    protected Regex SlashCommandNameRegex { get; set; } = new(@"^[-_\p{L}\p{N}\p{Sc}]{1,32}$");
+    protected Regex SlashCommandNameRegex { get; set; } = new(@"^[-_\p{L}\p{N}\p{Sc}]{1,32}$", RegexOptions.Compiled);
 
     /// <summary>
     ///     Transforms the given command name to the slash command compatible equivalent.
@@ -104,10 +104,13 @@ public abstract partial class DiscordBotBase
 
         // var commandCache = new Dictionary<ApplicationCommand, LocalApplicationCommand>();
 
-        static void GetCommands( /*Dictionary<ApplicationCommand, LocalApplicationCommand> commandCache,*/
+        static void GetCommands(
             ApplicationCommandMap.TopLevelNode topLevelNode, List<LocalApplicationCommand> localCommands)
         {
-            static void AddCommand( /*Dictionary<ApplicationCommand, LocalApplicationCommand> commandCache,*/
+            var slashCommandsByAlias = new Dictionary<string, LocalSlashCommand>(StringComparer.Ordinal);
+            Dictionary<Type, LocalSlashCommandOptionChoice[]?>? enumChoicesCache = null;
+
+            void AddCommand(
                 List<LocalApplicationCommand> localCommands, ApplicationCommand command)
             {
                 static void GetPermissions(IReadOnlyList<ICheck> checks, ref Optional<Permissions> requiredMemberPermissions, ref Optional<bool> isEnabledInPrivateChannels)
@@ -274,27 +277,17 @@ public abstract partial class DiscordBotBase
                     return false;
                 }
 
-                // var isCached = commandCache.TryGetValue(command, out var cachedLocalApplicationCommand);
-                LocalSlashCommand? localSlashCommand = null; /*= cachedLocalApplicationCommand as LocalSlashCommand;*/
-                var commandCount = localCommands.Count;
-                for (var i = 0; i < commandCount; i++)
+                LocalSlashCommand? localSlashCommand = null;
+                var topLevelAlias = names[^1].Alias;
+                if (slashCommandsByAlias.TryGetValue(topLevelAlias, out var existingLocalSlashCommand))
                 {
-                    var existingLocalCommand = localCommands[i];
-                    if (existingLocalCommand is not LocalSlashCommand existingLocalSlashCommand)
-                        continue;
-
-                    var alias = names[^1].Alias;
-                    if (existingLocalSlashCommand.Name != alias)
-                        continue;
-
                     if (nameCount == 1)
-                        throw new InvalidOperationException($"Duplicate top-level application command alias '{alias}' encountered.");
+                        throw new InvalidOperationException($"Duplicate top-level application command alias '{topLevelAlias}' encountered.");
 
                     if (HasNonSubcommandOptions(existingLocalSlashCommand))
-                        throw new InvalidOperationException($"The application command alias '{alias}' is used both as a standalone command and as a subcommand group; using subcommands or subcommand groups makes the base command unusable.");
+                        throw new InvalidOperationException($"The application command alias '{topLevelAlias}' is used both as a standalone command and as a subcommand group; using subcommands or subcommand groups makes the base command unusable.");
 
                     localSlashCommand = existingLocalSlashCommand;
-                    break;
                 }
 
                 if (localSlashCommand == null)
@@ -305,8 +298,7 @@ public abstract partial class DiscordBotBase
                     localSlashCommand.IsAgeRestricted = isAgeRestricted;
 
                     localCommands.Add(localSlashCommand);
-
-                    // commandCache.Add(command, localSlashCommand);
+                    slashCommandsByAlias.Add(topLevelAlias, localSlashCommand);
                 }
                 else
                 {
@@ -407,7 +399,7 @@ public abstract partial class DiscordBotBase
 
                     for (var i = 0; i < parameterCount; i++)
                     {
-                        static LocalSlashCommandOption GetOption(ApplicationParameter parameter)
+                        LocalSlashCommandOption GetOption(ApplicationParameter parameter)
                         {
                             // Discord documents NUMBER option bounds as any double between -2^53 and 2^53.
                             const double maximumSafeNumberOptionValue = 9_007_199_254_740_992d;
@@ -566,59 +558,70 @@ public abstract partial class DiscordBotBase
                             {
                                 if (typeInformation.ActualType.IsEnum && option.Type.Value != SlashCommandOptionType.String)
                                 {
-                                    var fields = typeInformation.ActualType.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                                    var names = new string[fields.Length];
-                                    var values = new object[fields.Length];
-                                    for (var i = 0; i < fields.Length; i++)
+                                    enumChoicesCache ??= new Dictionary<Type, LocalSlashCommandOptionChoice[]?>();
+                                    if (!enumChoicesCache.TryGetValue(typeInformation.ActualType, out var cachedChoices))
                                     {
-                                        var field = fields[i];
-                                        names[i] = field.GetCustomAttribute<ChoiceNameAttribute>()?.Name ?? field.Name;
-                                        values[i] = field.GetRawConstantValue()!;
-                                    }
-
-                                    // Source: Type.GetEnumData()
-                                    var comparer = Comparer.Default;
-                                    for (var i = 1; i < values.Length; i++)
-                                    {
-                                        var j = i;
-                                        var tempName = names[i];
-                                        var tempValue = values[i];
-                                        var exchanged = false;
-
-                                        while (comparer.Compare(values[j - 1], tempValue) > 0)
+                                        var fields = typeInformation.ActualType.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                                        if (fields.Length <= Discord.Limits.ApplicationCommand.Option.MaxChoiceAmount)
                                         {
-                                            names[j] = names[j - 1];
-                                            values[j] = values[j - 1];
-                                            j--;
-                                            exchanged = true;
-                                            if (j == 0)
-                                                break;
-                                        }
-
-                                        if (exchanged)
-                                        {
-                                            names[j] = tempName;
-                                            values[j] = tempValue;
-                                        }
-                                    }
-
-                                    // ---
-
-                                    if (names.Length <= Discord.Limits.ApplicationCommand.Option.MaxChoiceAmount)
-                                    {
-                                        var choices = new LocalSlashCommandOptionChoice[names.Length];
-                                        for (var i = 0; i < names.Length; i++)
-                                        {
-                                            var name = names[i];
-                                            var value = values.GetValue(i)!;
-                                            choices[i] = new LocalSlashCommandOptionChoice
+                                            var names = new string[fields.Length];
+                                            var values = new object[fields.Length];
+                                            for (var i = 0; i < fields.Length; i++)
                                             {
-                                                Name = name,
-                                                Value = value
-                                            };
+                                                var field = fields[i];
+                                                names[i] = field.GetCustomAttribute<ChoiceNameAttribute>()?.Name ?? field.Name;
+                                                values[i] = field.GetRawConstantValue()!;
+                                            }
+
+                                            // Source: Type.GetEnumData()
+                                            var comparer = Comparer.Default;
+                                            for (var i = 1; i < values.Length; i++)
+                                            {
+                                                var j = i;
+                                                var tempName = names[i];
+                                                var tempValue = values[i];
+                                                var exchanged = false;
+
+                                                while (comparer.Compare(values[j - 1], tempValue) > 0)
+                                                {
+                                                    names[j] = names[j - 1];
+                                                    values[j] = values[j - 1];
+                                                    j--;
+                                                    exchanged = true;
+                                                    if (j == 0)
+                                                        break;
+                                                }
+
+                                                if (exchanged)
+                                                {
+                                                    names[j] = tempName;
+                                                    values[j] = tempValue;
+                                                }
+                                            }
+
+                                            cachedChoices = new LocalSlashCommandOptionChoice[names.Length];
+                                            for (var i = 0; i < names.Length; i++)
+                                            {
+                                                cachedChoices[i] = new LocalSlashCommandOptionChoice
+                                                {
+                                                    Name = names[i],
+                                                    Value = values[i]
+                                                };
+                                            }
                                         }
 
-                                        option.Choices = choices;
+                                        enumChoicesCache[typeInformation.ActualType] = cachedChoices;
+                                    }
+
+                                    if (cachedChoices != null)
+                                    {
+                                        var clonedChoices = new LocalSlashCommandOptionChoice[cachedChoices.Length];
+                                        for (var i = 0; i < cachedChoices.Length; i++)
+                                        {
+                                            clonedChoices[i] = cachedChoices[i].Clone();
+                                        }
+
+                                        option.Choices = clonedChoices;
                                     }
                                     else
                                     {
@@ -746,17 +749,17 @@ public abstract partial class DiscordBotBase
             foreach (var contextMenuCommand in topLevelNode.ContextMenuCommands.Values)
                 AddCommand( /*commandCache,*/ localCommands, contextMenuCommand);
 
-            static void GetCommands( /*Dictionary<ApplicationCommand, LocalApplicationCommand> commandCache,*/
+            void WalkNode(
                 ApplicationCommandMap.Node node, List<LocalApplicationCommand> commands)
             {
                 foreach (var slashCommand in node.SlashCommands.Values)
-                    AddCommand( /*commandCache,*/ commands, slashCommand);
+                    AddCommand(commands, slashCommand);
 
                 foreach (var subnode in node.Nodes.Values)
-                    GetCommands( /*commandCache,*/ subnode, commands);
+                    WalkNode(subnode, commands);
             }
 
-            GetCommands( /*commandCache,*/ topLevelNode, localCommands);
+            WalkNode(topLevelNode, localCommands);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -925,18 +928,13 @@ public abstract partial class DiscordBotBase
         var cache = await cacheProvider.GetCacheAsync(cancellationToken).ConfigureAwait(false);
         await using (cache.ConfigureAwait(false))
         {
-            var requestOptions = new DefaultRestRequestOptions();
-
-            var applicationId = _applicationId ?? (_currentApplication ??= await this.FetchCurrentApplicationAsync(requestOptions, cancellationToken).ConfigureAwait(false)).Id;
             var entries = new List<(Snowflake? GuildId, IApplicationCommandCacheChanges Changes, IEnumerable<LocalApplicationCommand> Commands, bool IsOrphanedGuild)>();
-            var tasks = new List<Task<IReadOnlyList<IApplicationCommand>>>();
             if (_syncGlobalApplicationCommands)
             {
                 var changes = cache.GetChanges(null, globalCommands);
                 if (changes.Any || changes.AreInitial)
                 {
                     entries.Add((null, changes, globalCommands, false));
-                    tasks.Add(GetSyncStrategyTask(this, applicationId, null, globalCommands, changes, false, requestOptions, cancellationToken));
                 }
                 else
                 {
@@ -952,7 +950,6 @@ public abstract partial class DiscordBotBase
                     if (changes.Any || changes.AreInitial)
                     {
                         entries.Add((guildId, changes, commands, false));
-                        tasks.Add(GetSyncStrategyTask(this, applicationId, guildId, commands, changes, false, requestOptions, cancellationToken));
                     }
                     else
                     {
@@ -970,8 +967,21 @@ public abstract partial class DiscordBotBase
 
                     Logger.LogDebug("Guild ({0}) no longer has any declared commands, deleting its cached commands.", orphanedGuildId);
                     entries.Add((orphanedGuildId, changes, emptyCommands, true));
-                    tasks.Add(GetSyncStrategyTask(this, applicationId, orphanedGuildId, emptyCommands, changes, false, requestOptions, cancellationToken));
                 }
+            }
+
+            if (entries.Count == 0)
+            {
+                return;
+            }
+
+            var requestOptions = new DefaultRestRequestOptions();
+            var applicationId = _applicationId ?? (_currentApplication ??= await this.FetchCurrentApplicationAsync(requestOptions, cancellationToken).ConfigureAwait(false)).Id;
+            var tasks = new List<Task<IReadOnlyList<IApplicationCommand>>>(entries.Count);
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                tasks.Add(GetSyncStrategyTask(this, applicationId, entry.GuildId, entry.Commands, entry.Changes, false, requestOptions, cancellationToken));
             }
 
             var whenAllTask = Task.WhenAll(tasks);

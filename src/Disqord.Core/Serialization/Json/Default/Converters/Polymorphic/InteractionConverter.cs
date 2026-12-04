@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Disqord.Models;
 using Qommon;
 
@@ -10,54 +9,44 @@ internal sealed class InteractionConverter : PolymorphicJsonConverter<Interactio
 {
     public override InteractionJsonModel Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var node = JsonSerializer.Deserialize<JsonNode>(ref reader, options);
-        if (node == null)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
             Throw.InvalidOperationException("Invalid interaction node.");
         }
 
-        var typeNode = node["type"];
-        if (typeNode == null)
+        if (!JsonUtilities.TryReadInteractionHeader(ref reader, out var type, out var hasData, out var dataReader))
         {
             Throw.InvalidOperationException("Missing interaction type.");
         }
 
-        var type = typeNode.Deserialize<InteractionType>(options);
-
-        var interaction = node.Deserialize<InteractionJsonModel>(OptionsWithoutSelf);
+        var interaction = JsonSerializer.Deserialize<InteractionJsonModel>(ref reader, OptionsWithoutSelf);
         if (interaction == null)
         {
             Throw.InvalidOperationException("Failed to deserialize interaction.");
         }
 
-        var dataType = GetInteractionDataJsonModelType(type);
         InteractionDataJsonModel? data = null;
-        if (dataType != null)
+        if (type != InteractionType.Ping)
         {
-            var dataToken = node["data"];
-            if (dataToken == null)
+            if (!hasData)
             {
                 Throw.InvalidOperationException("Missing interaction data.");
             }
 
-            data = (InteractionDataJsonModel?) dataToken.Deserialize(dataType, options);
+            data = type switch
+            {
+                InteractionType.ApplicationCommand or InteractionType.ApplicationCommandAutoComplete
+                    => JsonSerializer.Deserialize<ApplicationCommandInteractionDataJsonModel>(ref dataReader, options),
+                InteractionType.MessageComponent
+                    => JsonSerializer.Deserialize<MessageComponentInteractionDataJsonModel>(ref dataReader, options),
+                InteractionType.ModalSubmit
+                    => JsonSerializer.Deserialize<ModalSubmitInteractionDataJsonModel>(ref dataReader, options),
+                _ => JsonSerializer.Deserialize<InteractionDataJsonModel>(ref dataReader, options)
+            };
         }
 
         interaction.Data = Optional.FromNullable(data);
         return interaction;
-    }
-
-    private static Type? GetInteractionDataJsonModelType(InteractionType componentType)
-    {
-        return componentType switch
-        {
-            InteractionType.Ping => null,
-            InteractionType.ApplicationCommand => typeof(ApplicationCommandInteractionDataJsonModel),
-            InteractionType.MessageComponent => typeof(MessageComponentInteractionDataJsonModel),
-            InteractionType.ApplicationCommandAutoComplete => typeof(ApplicationCommandInteractionDataJsonModel),
-            InteractionType.ModalSubmit => typeof(ModalSubmitInteractionDataJsonModel),
-            _ => typeof(InteractionDataJsonModel)
-        };
     }
 
     public override void Write(Utf8JsonWriter writer, InteractionJsonModel value, JsonSerializerOptions options)

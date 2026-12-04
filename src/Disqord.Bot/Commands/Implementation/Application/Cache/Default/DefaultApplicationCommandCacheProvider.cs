@@ -61,7 +61,7 @@ public partial class DefaultApplicationCommandCacheProvider : IApplicationComman
             throw new InvalidOperationException($"Failed to create the directory for the cache '{directoryPath}'.", ex);
         }
 
-        var memoryStream = new MemoryStream();
+        MemoryStream? memoryStream = null;
         CacheJsonModel? model;
         try
         {
@@ -69,6 +69,7 @@ public partial class DefaultApplicationCommandCacheProvider : IApplicationComman
 
             try
             {
+                memoryStream = new MemoryStream(fileStream.CanSeek ? (int) fileStream.Length : 4096);
                 await fileStream.CopyToAsync(memoryStream, cancellationToken).ConfigureAwait(false);
             }
             finally
@@ -98,7 +99,7 @@ public partial class DefaultApplicationCommandCacheProvider : IApplicationComman
             throw new InvalidOperationException("An exception occurred while getting the cache.", ex);
         }
 
-        return CreateCache(model != null && model.SchemaVersion != 0, memoryStream, model ?? new());
+        return CreateCache(model != null && model.SchemaVersion != 0, memoryStream ?? new MemoryStream(), model ?? new());
     }
 
     protected virtual async ValueTask DisposeCacheAsync(Cache cache)

@@ -48,18 +48,7 @@ public abstract partial class DiscordBotBase
         var methods = typeInfo.GetMethods(BindingFlags.Static | BindingFlags.Public);
         foreach (var method in methods)
         {
-            var attributes = method.GetCustomAttributes();
-            var isCallback = false;
-            foreach (var attribute in attributes)
-            {
-                if (attribute is MutateModuleAttribute)
-                {
-                    isCallback = true;
-                    break;
-                }
-            }
-
-            if (isCallback)
+            if (method.IsDefined(typeof(MutateModuleAttribute), inherit: true))
             {
                 method.Invoke(null, new object[] { this, module });
                 return;

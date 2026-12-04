@@ -2,6 +2,8 @@
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Disqord.Serialization.Json.Default;
 
 namespace Disqord.Serialization.Json;
 
@@ -15,13 +17,45 @@ public class JsonModel : IJsonNode
     /// </summary>
     public static readonly ConditionalWeakTable<JsonModel, IDictionary<string, IJsonNode?>> ExtensionDataCache = new();
 
+    internal object? _extensionData;
+    internal JsonSerializerOptions? _extensionDataOptions;
+
     /// <summary>
     ///     Gets the extension data dictionary.
     /// </summary>
     public IDictionary<string, IJsonNode?> ExtensionData
     {
-        get => ExtensionDataCache.GetValue(this, _ => new Dictionary<string, IJsonNode?>());
-        set => ExtensionDataCache.AddOrUpdate(this, value);
+        get
+        {
+            if (_extensionData is IDictionary<string, IJsonNode?> extensionData)
+                return extensionData;
+
+            if (_extensionData is Dictionary<string, JsonElement> rawData)
+                return MaterializeExtensionData(rawData);
+
+            extensionData = new Dictionary<string, IJsonNode?>();
+            _extensionData = extensionData;
+            return extensionData;
+        }
+        set
+        {
+            _extensionData = value;
+            _extensionDataOptions = null;
+        }
+    }
+
+    private IDictionary<string, IJsonNode?> MaterializeExtensionData(Dictionary<string, JsonElement> rawData)
+    {
+        var options = _extensionDataOptions!;
+        var converted = new Dictionary<string, IJsonNode?>(rawData.Count);
+        foreach (var property in rawData)
+        {
+            converted[property.Key] = DefaultJsonNode.Create(property.Value, options);
+        }
+
+        _extensionData = converted;
+        _extensionDataOptions = null;
+        return converted;
     }
 
     /// <summary>
@@ -30,7 +64,13 @@ public class JsonModel : IJsonNode
     /// <param name="key"> The extension data key. </param>
     public IJsonNode? this[string key]
     {
-        get => ExtensionDataCache.TryGetValue(this, out var extensionData) ? extensionData[key] : null;
+        get
+        {
+            if (TryGetExtensionData(this, out var extensionData))
+                return extensionData[key];
+
+            return null;
+        }
         set => ExtensionData[key] = value;
     }
 
@@ -77,6 +117,30 @@ public class JsonModel : IJsonNode
     /// </returns>
     public static bool TryGetExtensionData(JsonModel jsonModel, [MaybeNullWhen(false)] out IDictionary<string, IJsonNode?> extensionData)
     {
+        var data = jsonModel._extensionData;
+        if (data != null)
+        {
+            if (data is IDictionary<string, IJsonNode?> localData)
+            {
+                extensionData = localData;
+                return true;
+            }
+
+            if (data is Dictionary<string, JsonElement> rawData)
+            {
+                if (rawData.Count == 0)
+                {
+                    jsonModel._extensionData = null;
+                    jsonModel._extensionDataOptions = null;
+                    extensionData = null;
+                    return false;
+                }
+
+                extensionData = jsonModel.MaterializeExtensionData(rawData);
+                return true;
+            }
+        }
+
         return ExtensionDataCache.TryGetValue(jsonModel, out extensionData);
     }
 
@@ -91,6 +155,26 @@ public class JsonModel : IJsonNode
     /// </returns>
     public static bool TryGetExtensionDatum<T>(JsonModel jsonModel, string name, out T? extensionDatum)
     {
+        if (jsonModel._extensionData is Dictionary<string, JsonElement> rawData)
+        {
+            if (rawData.TryGetValue(name, out var element))
+            {
+                if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                {
+                    extensionDatum = default;
+                }
+                else
+                {
+                    extensionDatum = DefaultJsonNode.Create(element, jsonModel._extensionDataOptions!)!.ToType<T>();
+                }
+
+                return true;
+            }
+
+            extensionDatum = default;
+            return false;
+        }
+
         if (TryGetExtensionData(jsonModel, out var extensionData) && extensionData.TryGetValue(name, out var extensionDatumNode))
         {
             extensionDatum = extensionDatumNode != null

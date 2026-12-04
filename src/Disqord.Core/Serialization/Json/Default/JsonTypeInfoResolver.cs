@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Qommon;
@@ -13,47 +12,30 @@ namespace Disqord.Serialization.Json.Default;
 
 internal class JsonTypeInfoResolver : DefaultJsonTypeInfoResolver
 {
-    private static readonly ConditionalWeakTable<JsonModel, Dictionary<string, object?>> _extensionDataCache = new();
-
     public override JsonTypeInfo GetTypeInfo(Type type, JsonSerializerOptions options)
     {
         var jsonTypeInfo = base.GetTypeInfo(type, options);
 
         var jsonProperties = jsonTypeInfo.Properties;
-        var jsonPropertyCount = jsonProperties.Count;
-        List<JsonPropertyInfo>? jsonPropertiesToRemove = null;
-        for (var i = 0; i < jsonPropertyCount; i++)
+        for (var i = jsonProperties.Count - 1; i >= 0; i--)
         {
             var jsonProperty = jsonProperties[i];
-            var fieldInfo = jsonProperty.AttributeProvider as FieldInfo;
-            if (fieldInfo == null)
+            if (jsonProperty.AttributeProvider is not FieldInfo fieldInfo)
             {
-                (jsonPropertiesToRemove ??= new()).Add(jsonProperty);
+                jsonProperties.RemoveAt(i);
                 continue;
             }
 
-            var attributes = fieldInfo.GetCustomAttributes();
-            JsonPropertyAttribute? jsonPropertyAttribute = null;
-            foreach (var attribute in attributes)
+            if (fieldInfo.IsDefined(typeof(JsonIgnoreAttribute), inherit: true))
             {
-                if (attribute is JsonIgnoreAttribute)
-                {
-                    jsonPropertyAttribute = null;
-                    break;
-                }
-
-                if (jsonPropertyAttribute == null)
-                {
-                    if (attribute is JsonPropertyAttribute)
-                    {
-                        jsonPropertyAttribute = Unsafe.As<JsonPropertyAttribute>(attribute);
-                    }
-                }
+                jsonProperties.RemoveAt(i);
+                continue;
             }
 
+            var jsonPropertyAttribute = fieldInfo.GetCustomAttribute<JsonPropertyAttribute>(inherit: true);
             if (jsonPropertyAttribute == null)
             {
-                (jsonPropertiesToRemove ??= new()).Add(jsonProperty);
+                jsonProperties.RemoveAt(i);
                 continue;
             }
 
@@ -68,69 +50,75 @@ internal class JsonTypeInfoResolver : DefaultJsonTypeInfoResolver
 
                 jsonProperty.SetIgnoreCondition(JsonIgnoreCondition.WhenWritingDefault);
             }
-            else
+            else if (jsonPropertyAttribute.NullValueHandling == NullValueHandling.Ignore)
             {
-                if (jsonPropertyAttribute.NullValueHandling == NullValueHandling.Ignore)
-                {
-                    jsonProperty.SetIgnoreCondition(JsonIgnoreCondition.WhenWritingNull);
-                }
+                jsonProperty.SetIgnoreCondition(JsonIgnoreCondition.WhenWritingNull);
             }
-        }
-
-        if (jsonPropertiesToRemove != null)
-        {
-            foreach (var jsonProperty in jsonPropertiesToRemove)
-                jsonTypeInfo.Properties.Remove(jsonProperty);
         }
 
         if (type.IsAssignableTo(typeof(JsonModel)))
         {
-            var extensionData = jsonTypeInfo.CreateJsonPropertyInfo(typeof(Dictionary<string, object?>), "InternalExtensionData");
+            var skippedProperties = GetSkippedProperties(type);
+            if (skippedProperties != null)
+            {
+                for (var i = 0; i < skippedProperties.Length; i++)
+                {
+                    var skippedProperty = jsonTypeInfo.CreateJsonPropertyInfo(typeof(object), skippedProperties[i]);
+                    skippedProperty.CustomConverter = JsonUtilities.SkipPropertyConverter.Instance;
+                    skippedProperty.Get = static _ => null;
+                    skippedProperty.Set = static (_, _) => { };
+                    skippedProperty.ShouldSerialize = static (_, _) => false;
+                    jsonProperties.Add(skippedProperty);
+                }
+            }
+
+            var extensionData = jsonTypeInfo.CreateJsonPropertyInfo(typeof(Dictionary<string, JsonElement>), "InternalExtensionData");
             extensionData.IsExtensionData = true;
 
-            // Necessary for STJ to deserialize extension data.
-            extensionData.Set = static (_, _) => { };
+            extensionData.Set = (obj, value) =>
+            {
+                var model = Unsafe.As<JsonModel>(obj);
+                model._extensionData = value;
+                model._extensionDataOptions = options;
+            };
 
             extensionData.Get = obj =>
             {
-                var model = Guard.IsAssignableToType<JsonModel>(obj);
-                return _extensionDataCache.GetValue(model, model =>
+                var model = Unsafe.As<JsonModel>(obj);
+                var data = model._extensionData;
+                if (data == null)
                 {
-                    var extensionData = new Dictionary<string, object?>();
-                    foreach (var property in model.ExtensionData)
-                    {
-                        extensionData[property.Key] = property.Value is JsonModel modelValue
-                            ? JsonSerializer.SerializeToNode(modelValue, options)
-                            : property.Value?.ToType<JsonNode>();
-                    }
-
-                    return extensionData;
-                });
-            };
-
-            var skippedProperties = GetSkippedProperties(type);
-
-            // Flush InternalExtensionData to JsonModel.ExtensionData
-            jsonTypeInfo.OnDeserialized += obj =>
-            {
-                var model = Guard.IsAssignableToType<JsonModel>(obj);
-                if (_extensionDataCache.TryGetValue(model, out var extensionData))
-                {
-                    model.ExtensionData.Clear();
-
-                    foreach (var property in extensionData)
-                    {
-                        if (skippedProperties != null && Array.IndexOf(skippedProperties, property.Key) != -1)
-                            continue;
-
-                        model.ExtensionData[property.Key] = DefaultJsonNode.Create(JsonSerializer.SerializeToNode(property.Value, options), options);
-                    }
-
-                    _extensionDataCache.Remove(model);
+                    return null;
                 }
+
+                if (data is Dictionary<string, JsonElement> rawDict)
+                {
+                    return rawDict;
+                }
+
+                var modelExtensionData = (IDictionary<string, IJsonNode?>) data;
+                if (modelExtensionData.Count == 0)
+                {
+                    return null;
+                }
+
+                var dict = new Dictionary<string, JsonElement>(modelExtensionData.Count);
+                foreach (var property in modelExtensionData)
+                {
+                    dict[property.Key] = property.Value switch
+                    {
+                        null => JsonUtilities.NullElement,
+                        DefaultJsonNode defaultNode when defaultNode.HasElement => defaultNode.Element,
+                        DefaultJsonNode defaultNode => JsonSerializer.SerializeToElement(defaultNode.Node, options),
+                        JsonModel modelValue => JsonSerializer.SerializeToElement(modelValue, modelValue.GetType(), options),
+                        _ => property.Value.ToType<JsonElement>()
+                    };
+                }
+
+                return dict;
             };
 
-            jsonTypeInfo.Properties.Add(extensionData);
+            jsonProperties.Add(extensionData);
         }
 
         return jsonTypeInfo;

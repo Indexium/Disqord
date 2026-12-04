@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Disqord.DependencyInjection.Extensions;
 using Disqord.Gateway.Api.Default;
@@ -56,6 +57,7 @@ public static class DiscordClientHostBuilderExtensions
         var serviceAssemblies = discordContext.ServiceAssemblies;
         if (serviceAssemblies != null)
         {
+            HashSet<Type>? existingServiceTypes = null;
             for (var i = 0; i < serviceAssemblies.Count; i++)
             {
                 var types = serviceAssemblies[i].GetExportedTypes();
@@ -67,18 +69,26 @@ public static class DiscordClientHostBuilderExtensions
                     if (!typeof(DiscordClientService).IsAssignableFrom(type))
                         continue;
 
-                    var hasService = false;
-                    for (var j = 0; j < services.Count; j++)
+                    if (existingServiceTypes == null)
                     {
-                        var service = services[j];
-                        if (service.ServiceType != type && (service.ServiceType != typeof(IHostedService) || service.GetImplementationType() != type))
-                            continue;
-
-                        hasService = true;
-                        break;
+                        existingServiceTypes = new HashSet<Type>(services.Count);
+                        for (var j = 0; j < services.Count; j++)
+                        {
+                            var service = services[j];
+                            if (service.ServiceType == typeof(IHostedService))
+                            {
+                                var implType = service.GetImplementationType();
+                                if (implType != null)
+                                    existingServiceTypes.Add(implType);
+                            }
+                            else
+                            {
+                                existingServiceTypes.Add(service.ServiceType);
+                            }
+                        }
                     }
 
-                    if (hasService)
+                    if (!existingServiceTypes.Add(type))
                         continue;
 
                     services.AddDiscordClientService(type);

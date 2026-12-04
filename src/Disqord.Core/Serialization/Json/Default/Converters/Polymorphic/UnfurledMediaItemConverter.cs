@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Disqord.Models;
 using Qommon;
 
@@ -10,18 +9,14 @@ internal sealed class UnfurledMediaItemConverter : PolymorphicJsonConverter<Unfu
 {
     public override UnfurledMediaItemJsonModel? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var node = JsonSerializer.Deserialize<JsonNode>(ref reader, options);
-        if (node == null)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
             Throw.InvalidOperationException("Invalid unfurled media item node.");
         }
 
-        var unfurledMediaItemType = node["loading_state"] != null
-            ? typeof(ResolvedUnfurledMediaItemJsonModel)
-            : typeof(UnfurledMediaItemJsonModel);
-
-        var deserializeOptions = unfurledMediaItemType == typeof(UnfurledMediaItemJsonModel) ? OptionsWithoutSelf : options;
-        return (UnfurledMediaItemJsonModel?) node.Deserialize(unfurledMediaItemType, deserializeOptions);
+        return JsonUtilities.HasTopLevelProperty(ref reader, "loading_state"u8)
+            ? JsonSerializer.Deserialize<ResolvedUnfurledMediaItemJsonModel>(ref reader, options)
+            : JsonSerializer.Deserialize<UnfurledMediaItemJsonModel>(ref reader, OptionsWithoutSelf);
     }
 
     public override void Write(Utf8JsonWriter writer, UnfurledMediaItemJsonModel value, JsonSerializerOptions options)

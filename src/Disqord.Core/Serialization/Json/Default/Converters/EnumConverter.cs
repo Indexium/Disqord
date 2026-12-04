@@ -1,5 +1,5 @@
 using System;
-using System.Globalization;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
@@ -19,7 +19,7 @@ internal sealed class EnumConverter : JsonConverterFactory
 
     public override JsonConverter? CreateConverter(Type typeToConvert, JsonSerializerOptions options)
     {
-        var converterType = typeToConvert.GetCustomAttribute<StringEnumAttribute>() != null
+        var converterType = typeToConvert.IsDefined(typeof(StringEnumAttribute), inherit: false)
             ? typeof(StringEnumConverterImpl<>)
             : typeof(NumberEnumConverterImpl<>);
 
@@ -29,6 +29,25 @@ internal sealed class EnumConverter : JsonConverterFactory
     private class NumberEnumConverterImpl<TEnum> : JsonConverter<TEnum>
         where TEnum : struct, Enum
     {
+        private static readonly TypeCode UnderlyingTypeCode = Type.GetTypeCode(Enum.GetUnderlyingType(typeof(TEnum)));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong ToUInt64(TEnum value)
+        {
+            return UnderlyingTypeCode switch
+            {
+                TypeCode.Byte => Unsafe.As<TEnum, byte>(ref value),
+                TypeCode.SByte => (ulong) Unsafe.As<TEnum, sbyte>(ref value),
+                TypeCode.UInt16 => Unsafe.As<TEnum, ushort>(ref value),
+                TypeCode.Int16 => (ulong) Unsafe.As<TEnum, short>(ref value),
+                TypeCode.UInt32 => Unsafe.As<TEnum, uint>(ref value),
+                TypeCode.Int32 => (ulong) Unsafe.As<TEnum, int>(ref value),
+                TypeCode.UInt64 => Unsafe.As<TEnum, ulong>(ref value),
+                TypeCode.Int64 => (ulong) Unsafe.As<TEnum, long>(ref value),
+                _ => Throw.InvalidOperationException<ulong>("Unsupported enum underlying type.")
+            };
+        }
+
         public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
             var value = 0ul;
@@ -56,7 +75,7 @@ internal sealed class EnumConverter : JsonConverterFactory
 
         public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
         {
-            var ulongValue = ((IConvertible) value).ToUInt64(CultureInfo.InvariantCulture);
+            var ulongValue = ToUInt64(value);
             if (ulongValue <= JsonUtilities.MaxSafeInteger)
             {
                 writer.WriteNumberValue(ulongValue);
@@ -72,7 +91,7 @@ internal sealed class EnumConverter : JsonConverterFactory
         public override void WriteAsPropertyName(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
         {
             var buffer = (stackalloc byte[20]);
-            var ulongValue = ((IConvertible) value).ToUInt64(CultureInfo.InvariantCulture);
+            var ulongValue = ToUInt64(value);
             ulongValue.TryFormat(buffer, out var countWritten);
             writer.WritePropertyName(buffer[..countWritten]);
         }
@@ -83,6 +102,7 @@ internal sealed class EnumConverter : JsonConverterFactory
     {
         private readonly JsonEncodedText[] _names;
         private readonly TEnum[] _values;
+        private readonly Dictionary<TEnum, JsonEncodedText> _valueToName;
 
         public StringEnumConverterImpl()
         {
@@ -110,15 +130,19 @@ internal sealed class EnumConverter : JsonConverterFactory
 
             _names = Array.ConvertAll(names, static name => JsonEncodedText.Encode(name));
             _values = Enum.GetValues<TEnum>();
+            _valueToName = new Dictionary<TEnum, JsonEncodedText>(_values.Length);
+            for (var i = 0; i < _values.Length; i++)
+            {
+                _valueToName.TryAdd(_values[i], _names[i]);
+            }
         }
 
         public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
             if (reader.TokenType == JsonTokenType.String)
             {
-                if ((!reader.HasValueSequence
-                    ? reader.ValueSpan
-                    : reader.ValueSequence.FirstSpan)[0] is >= 0x30 and <= 0x39)
+                var firstSpan = !reader.HasValueSequence ? reader.ValueSpan : reader.ValueSequence.FirstSpan;
+                if (firstSpan.Length > 0 && firstSpan[0] is >= 0x30 and <= 0x39)
                 {
                     // The string value is a number
                     var numberValue = reader.ReadUInt64FromString();
@@ -128,8 +152,6 @@ internal sealed class EnumConverter : JsonConverterFactory
                 for (var i = 0; i < _names.Length; i++)
                 {
                     var name = _names[i];
-
-                    // TODO: performance check
                     if (reader.ValueTextEquals(name.EncodedUtf8Bytes))
                     {
                         return _values[i];
@@ -148,28 +170,23 @@ internal sealed class EnumConverter : JsonConverterFactory
 
         public override TEnum ReadAsPropertyName(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
-            TEnum value = default;
             for (var i = 0; i < _names.Length; i++)
             {
                 var name = _names[i];
-
-                // TODO: performance check
                 if (reader.ValueTextEquals(name.EncodedUtf8Bytes))
                 {
-                    value = _values[i];
-                    break;
+                    return _values[i];
                 }
             }
 
-            return value;
+            return default;
         }
 
         public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
         {
-            var index = Array.IndexOf(_values, value);
-            if (index != -1)
+            if (_valueToName.TryGetValue(value, out var name))
             {
-                writer.WriteStringValue(_names[index]);
+                writer.WriteStringValue(name);
             }
             else
             {
@@ -179,10 +196,9 @@ internal sealed class EnumConverter : JsonConverterFactory
 
         public override void WriteAsPropertyName(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
         {
-            var index = Array.IndexOf(_values, value);
-            if (index != -1)
+            if (_valueToName.TryGetValue(value, out var name))
             {
-                writer.WritePropertyName(_names[index]);
+                writer.WritePropertyName(name);
             }
             else
             {

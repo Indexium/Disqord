@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Disqord.Models;
 using Qommon;
 
@@ -10,44 +9,35 @@ internal sealed class ComponentConverter : PolymorphicJsonConverter<BaseComponen
 {
     public override BaseComponentJsonModel? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var node = JsonSerializer.Deserialize<JsonNode>(ref reader, options);
-        if (node == null)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
             Throw.InvalidOperationException("Invalid component node.");
         }
 
-        var type = node["type"];
-        if (type == null)
+        if (!JsonUtilities.TryReadTopLevelInt32Property(ref reader, "type"u8, out var rawType))
         {
             Throw.InvalidOperationException("Missing component type.");
         }
 
-        var componentType = GetComponentJsonModelType(type.Deserialize<ComponentType>(options));
-        var deserializeOptions = componentType == typeof(BaseComponentJsonModel) ? OptionsWithoutSelf : options;
-        return (BaseComponentJsonModel?) node.Deserialize(componentType, deserializeOptions);
-    }
-
-    private static Type GetComponentJsonModelType(ComponentType componentType)
-    {
-        return componentType switch
+        return (ComponentType) rawType switch
         {
             ComponentType.Row or ComponentType.Button or ComponentType.StringSelection or ComponentType.TextInput
                 or ComponentType.UserSelection or ComponentType.RoleSelection
                 or ComponentType.MentionableSelection or ComponentType.ChannelSelection
-                => typeof(ComponentJsonModel),
-            ComponentType.Section => typeof(SectionComponentJsonModel),
-            ComponentType.TextDisplay => typeof(TextDisplayComponentJsonModel),
-            ComponentType.Thumbnail => typeof(ThumbnailComponentJsonModel),
-            ComponentType.MediaGallery => typeof(MediaGalleryComponentJsonModel),
-            ComponentType.File => typeof(FileComponentJsonModel),
-            ComponentType.Separator => typeof(SeparatorComponentJsonModel),
-            ComponentType.Container => typeof(ContainerComponentJsonModel),
-            ComponentType.Label => typeof(LabelComponentJsonModel),
-            ComponentType.FileUpload => typeof(FileUploadComponentJsonModel),
-            ComponentType.RadioGroup => typeof(RadioGroupComponentJsonModel),
-            ComponentType.CheckboxGroup => typeof(CheckboxGroupComponentJsonModel),
-            ComponentType.Checkbox => typeof(CheckboxComponentJsonModel),
-            _ => typeof(BaseComponentJsonModel)
+                => JsonSerializer.Deserialize<ComponentJsonModel>(ref reader, options),
+            ComponentType.Section => JsonSerializer.Deserialize<SectionComponentJsonModel>(ref reader, options),
+            ComponentType.TextDisplay => JsonSerializer.Deserialize<TextDisplayComponentJsonModel>(ref reader, options),
+            ComponentType.Thumbnail => JsonSerializer.Deserialize<ThumbnailComponentJsonModel>(ref reader, options),
+            ComponentType.MediaGallery => JsonSerializer.Deserialize<MediaGalleryComponentJsonModel>(ref reader, options),
+            ComponentType.File => JsonSerializer.Deserialize<FileComponentJsonModel>(ref reader, options),
+            ComponentType.Separator => JsonSerializer.Deserialize<SeparatorComponentJsonModel>(ref reader, options),
+            ComponentType.Container => JsonSerializer.Deserialize<ContainerComponentJsonModel>(ref reader, options),
+            ComponentType.Label => JsonSerializer.Deserialize<LabelComponentJsonModel>(ref reader, options),
+            ComponentType.FileUpload => JsonSerializer.Deserialize<FileUploadComponentJsonModel>(ref reader, options),
+            ComponentType.RadioGroup => JsonSerializer.Deserialize<RadioGroupComponentJsonModel>(ref reader, options),
+            ComponentType.CheckboxGroup => JsonSerializer.Deserialize<CheckboxGroupComponentJsonModel>(ref reader, options),
+            ComponentType.Checkbox => JsonSerializer.Deserialize<CheckboxComponentJsonModel>(ref reader, options),
+            _ => JsonSerializer.Deserialize<BaseComponentJsonModel>(ref reader, OptionsWithoutSelf)
         };
     }
 
