@@ -8,6 +8,7 @@ using Disqord.Http;
 using Disqord.Models;
 using Disqord.Rest.Api;
 using Disqord.Rest.Pagination;
+using Disqord.Serialization.Json;
 using Qommon;
 using Qommon.Collections.ReadOnly;
 
@@ -710,6 +711,34 @@ public static partial class RestClientExtensions
         return client.ApiClient.DeleteRoleAsync(guildId, roleId, options, cancellationToken);
     }
 
+    /// <summary>
+    ///     Fetches the guild permissions of the member, combining their roles with the <c>@everyone</c> role.
+    /// </summary>
+    /// <returns>
+    ///     The guild permissions of the member.
+    /// </returns>
+    public static async Task<Permissions> FetchGuildMemberPermissionsAsync(this IRestClient client,
+        Snowflake guildId, Snowflake memberId,
+        IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var model = await client.ApiClient.FetchGuildMemberPermissionsAsync(guildId, memberId, options, cancellationToken).ConfigureAwait(false);
+        return model.Permissions;
+    }
+
+    /// <summary>
+    ///     Fetches the guild permissions of the role combined with the <c>@everyone</c> role.
+    /// </summary>
+    /// <returns>
+    ///     The guild permissions of the role.
+    /// </returns>
+    public static async Task<Permissions> FetchGuildRolePermissionsAsync(this IRestClient client,
+        Snowflake guildId, Snowflake roleId,
+        IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var model = await client.ApiClient.FetchGuildRolePermissionsAsync(guildId, roleId, options, cancellationToken).ConfigureAwait(false);
+        return model.Permissions;
+    }
+
     public static async Task<int> FetchPruneGuildCountAsync(this IRestClient client,
         Snowflake guildId, int days, IEnumerable<Snowflake>? roleIds = null,
         IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
@@ -1007,7 +1036,7 @@ public static partial class RestClientExtensions
             }
 
             var count = page.FoundMessages.Count;
-            if (count == 0 || count < pageSize)
+            if (count == 0)
             {
                 break;
             }
@@ -1082,10 +1111,21 @@ public static partial class RestClientExtensions
             var delay = TimeSpan.FromSeconds(1);
             while (true)
             {
-                model = await client.ApiClient.SearchMessagesAsync(guildId, queryParameters, options, cancellationToken).ConfigureAwait(false);
-                if (!model.DoingDeepHistoricalIndex)
+                try
                 {
-                    break;
+                    model = await client.ApiClient.SearchMessagesAsync(guildId, queryParameters, options, cancellationToken).ConfigureAwait(false);
+                    if (!model.DoingDeepHistoricalIndex)
+                    {
+                        break;
+                    }
+                }
+                catch (RestApiException ex) when (IsSearchIndexNotReady(ex))
+                {
+                    if (TryGetRetryAfter(ex, out var retryAfter))
+                    {
+                        await Task.Delay(retryAfter, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
                 }
 
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -1098,6 +1138,25 @@ public static partial class RestClientExtensions
         }
 
         return new TransientMessageSearchResponse(client, model);
+    }
+
+    private static bool IsSearchIndexNotReady(RestApiException exception)
+    {
+        return exception.StatusCode == HttpResponseStatusCode.Accepted && exception.IsError(RestApiErrorCode.SearchMessagesError);
+    }
+
+    private static bool TryGetRetryAfter(RestApiException exception, out TimeSpan retryAfter)
+    {
+        if (exception.ErrorModel is { } errorModel
+            && JsonModel.TryGetExtensionDatum<double?>(errorModel, "retry_after", out var retryAfterSeconds)
+            && retryAfterSeconds > 0)
+        {
+            retryAfter = TimeSpan.FromSeconds(retryAfterSeconds.Value);
+            return true;
+        }
+
+        retryAfter = default;
+        return false;
     }
 
     private static void PopulateSearchQueryParameters(LocalMessageSearch search, Dictionary<string, object> queryParameters)

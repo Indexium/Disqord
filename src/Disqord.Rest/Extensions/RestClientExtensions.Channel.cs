@@ -518,6 +518,45 @@ public static partial class RestClientExtensions
         return client.ApiClient.DeleteOverwriteAsync(channelId, targetId, options, cancellationToken);
     }
 
+    /// <summary>
+    ///     Fetches the permissions of the member in the channel, including their roles and the channel's overwrites.
+    ///     Threads use the overwrites of their parent channel.
+    /// </summary>
+    /// <remarks>
+    ///     Set <paramref name="applyImplicitPermissions"/> to <see langword="false"/> to skip implicitly denying permissions
+    ///     when the member is missing <see cref="Permissions.ViewChannels"/>, or <see cref="Permissions.Connect"/> in voice and stage channels.
+    ///     Implicit permissions are never applied to bot members in the returned permissions, even though Discord enforces them for bots.
+    /// </remarks>
+    /// <returns>
+    ///     The permissions of the member in the channel.
+    /// </returns>
+    public static async Task<Permissions> FetchChannelMemberPermissionsAsync(this IRestClient client,
+        Snowflake channelId, Snowflake memberId, bool applyImplicitPermissions = true,
+        IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var model = await client.ApiClient.FetchChannelMemberPermissionsAsync(channelId, memberId, applyImplicitPermissions, options, cancellationToken).ConfigureAwait(false);
+        return model.Permissions;
+    }
+
+    /// <summary>
+    ///     Fetches the permissions of the role combined with the <c>@everyone</c> role in the channel, including their overwrites.
+    ///     Threads use the overwrites of their parent channel.
+    /// </summary>
+    /// <remarks>
+    ///     Set <paramref name="applyImplicitPermissions"/> to <see langword="false"/> to skip implicitly denying permissions
+    ///     when the role is missing <see cref="Permissions.ViewChannels"/>, or <see cref="Permissions.Connect"/> in voice and stage channels.
+    /// </remarks>
+    /// <returns>
+    ///     The permissions of the role in the channel.
+    /// </returns>
+    public static async Task<Permissions> FetchChannelRolePermissionsAsync(this IRestClient client,
+        Snowflake channelId, Snowflake roleId, bool applyImplicitPermissions = true,
+        IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var model = await client.ApiClient.FetchChannelRolePermissionsAsync(channelId, roleId, applyImplicitPermissions, options, cancellationToken).ConfigureAwait(false);
+        return model.Permissions;
+    }
+
     public static async Task<IReadOnlyList<IInvite>> FetchChannelInvitesAsync(this IRestClient client,
         Snowflake channelId,
         IRestRequestOptions? options = null, CancellationToken cancellationToken = default)
@@ -1006,6 +1045,16 @@ public static partial class RestClientExtensions
 
     private static bool IsComponentsV2FlagNeeded(IEnumerable<LocalComponent>? components)
     {
-        return components != null && (components.Any(static component => component.IsComponentV2()) || components.Count() > 5);
+        return components != null && (components.Any(static component => IsOrContainsComponentV2(component)) || components.Count() > 5);
+    }
+
+    private static bool IsOrContainsComponentV2(LocalComponent component)
+    {
+        if (component is LocalRowComponent row)
+        {
+            return row.Components.GetValueOrDefault()?.Any(static child => child.IsComponentV2()) == true;
+        }
+
+        return component.IsComponentV2();
     }
 }

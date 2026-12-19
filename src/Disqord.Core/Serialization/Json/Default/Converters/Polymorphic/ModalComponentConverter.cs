@@ -31,6 +31,7 @@ internal sealed class ModalComponentConverter : PolymorphicJsonConverter<ModalBa
             ComponentType.RadioGroup => JsonSerializer.Deserialize<ModalRadioGroupComponentJsonModel>(ref reader, options),
             ComponentType.CheckboxGroup => JsonSerializer.Deserialize<ModalCheckboxGroupComponentJsonModel>(ref reader, options),
             ComponentType.Checkbox => JsonSerializer.Deserialize<ModalCheckboxComponentJsonModel>(ref reader, options),
+            ComponentType.ColorPicker => JsonSerializer.Deserialize<ModalColorPickerComponentJsonModel>(ref reader, options),
             _ => JsonSerializer.Deserialize<ModalBaseComponentJsonModel>(ref reader, OptionsWithoutSelf)
         };
     }

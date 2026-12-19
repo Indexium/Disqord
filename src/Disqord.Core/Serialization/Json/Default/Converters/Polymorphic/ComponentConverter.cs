@@ -37,6 +37,10 @@ internal sealed class ComponentConverter : PolymorphicJsonConverter<BaseComponen
             ComponentType.RadioGroup => JsonSerializer.Deserialize<RadioGroupComponentJsonModel>(ref reader, options),
             ComponentType.CheckboxGroup => JsonSerializer.Deserialize<CheckboxGroupComponentJsonModel>(ref reader, options),
             ComponentType.Checkbox => JsonSerializer.Deserialize<CheckboxComponentJsonModel>(ref reader, options),
+            ComponentType.Collapsible => JsonSerializer.Deserialize<CollapsibleComponentJsonModel>(ref reader, options),
+            ComponentType.OverflowMenu => JsonSerializer.Deserialize<OverflowMenuComponentJsonModel>(ref reader, options),
+            ComponentType.MenuActionItem => JsonSerializer.Deserialize<MenuActionItemComponentJsonModel>(ref reader, options),
+            ComponentType.ColorPicker => JsonSerializer.Deserialize<ColorPickerComponentJsonModel>(ref reader, options),
             _ => JsonSerializer.Deserialize<BaseComponentJsonModel>(ref reader, OptionsWithoutSelf)
         };
     }

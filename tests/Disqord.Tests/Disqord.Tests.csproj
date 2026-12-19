@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Disqord.Core\Disqord.Core.csproj" />
+    <ProjectReference Include="..\..\src\Disqord.EmojiMap\Disqord.EmojiMap.csproj" />
     <ProjectReference Include="..\..\src\Disqord.Rest\Disqord.Rest.csproj" />
     <ProjectReference Include="..\..\src\Disqord.Bot\Disqord.Bot.csproj" />
     <ProjectReference Include="..\..\src\Disqord.Rest.Api\Disqord.Rest.Api.csproj" />
