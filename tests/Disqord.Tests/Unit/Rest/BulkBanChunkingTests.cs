@@ -137,7 +137,7 @@ public class BulkBanChunkingTests
     }
 
     [Test]
-    public void CreateBansAsync_ApiClientVariant_StillThrowsFailedToBanUsers()
+    public async Task CreateBansAsync_ApiClientVariant_StillThrowsFailedToBanUsers()
     {
         // Arrange
         var apiClient = new RecordingBulkBanApiClient
@@ -151,7 +151,7 @@ public class BulkBanChunkingTests
         };
 
         // Act & Assert
-        var exception = Assert.ThrowsAsync<RestApiException>(async () => await apiClient.CreateBansAsync(GuildId, content));
+        var exception = await Assert.ThrowsAsync<RestApiException>(async () => await apiClient.CreateBansAsync(GuildId, content));
         Assert.That(exception!.IsError(RestApiErrorCode.FailedToBanUsers), Is.True);
     }
 

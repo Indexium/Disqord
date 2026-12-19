@@ -279,8 +279,8 @@ public class DefaultShardReconnectTests
 
         resumingConnection.Close(closeStatus);
 
-        var exception = Assert.ThrowsAsync<WebSocketClosedException>(() => harness.RunTask.WaitAsync(TestWait.Timeout));
-        Assert.Multiple(() =>
+        var exception = await Assert.ThrowsAsync<WebSocketClosedException>(() => harness.RunTask.WaitAsync(TestWait.Timeout));
+        await Assert.MultipleAsync(async () =>
         {
             Assert.That(exception!.CloseStatus, Is.EqualTo(closeStatus));
             Assert.That(harness.Log.Count("ShardSetInvalidated"), Is.EqualTo(invalidatesShardSet ? 1 : 0));
@@ -289,8 +289,8 @@ public class DefaultShardReconnectTests
             Assert.That(harness.Gateway.ConnectUris, Has.Length.EqualTo(2));
 
             // Whoever waits for the shard has to learn that it will not become ready.
-            Assert.ThrowsAsync<WebSocketClosedException>(() => readyTask.WaitAsync(TestWait.Timeout));
-            Assert.ThrowsAsync<WebSocketClosedException>(() => harness.Shard.WaitForReadyAsync(default).WaitAsync(TestWait.Timeout));
+            await Assert.ThrowsAsync<WebSocketClosedException>(() => readyTask.WaitAsync(TestWait.Timeout));
+            await Assert.ThrowsAsync<WebSocketClosedException>(() => harness.Shard.WaitForReadyAsync(default).WaitAsync(TestWait.Timeout));
         });
     }
 

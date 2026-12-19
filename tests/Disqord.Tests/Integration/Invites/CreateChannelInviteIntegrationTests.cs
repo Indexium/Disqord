@@ -47,7 +47,7 @@ public class CreateChannelInviteIntegrationTests : IntegrationTestBase
         var ownerId = guild!.OwnerId;
 
         // Act
-        var exception = Assert.ThrowsAsync<RestApiException>(async () => await RestClient.CreateInviteAsync(VoiceChannelId, targetStreamUserId: ownerId));
+        var exception = await Assert.ThrowsAsync<RestApiException>(async () => await RestClient.CreateInviteAsync(VoiceChannelId, targetStreamUserId: ownerId));
 
         // Assert
         Assert.That(exception!.IsError(RestApiErrorCode.InvalidFormBody), Is.True);

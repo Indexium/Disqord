@@ -17,7 +17,7 @@ public class MessageSearchIndexNotReadyTests
     private static readonly Snowflake GuildId = new(1234UL);
 
     [Test]
-    public void SearchMessagesAsync_IndexNotReadyWithoutWaiting_ThrowsSearchMessagesError()
+    public async Task SearchMessagesAsync_IndexNotReadyWithoutWaiting_ThrowsSearchMessagesError()
     {
         // Arrange
         var rateLimiter = new FakeRestRateLimiter
@@ -28,7 +28,7 @@ public class MessageSearchIndexNotReadyTests
         var client = new FakeRestClient(CreateApiClient(rateLimiter));
 
         // Act & Assert
-        var exception = Assert.ThrowsAsync<RestApiException>(async () => await client.SearchMessagesAsync(GuildId, new LocalMessageSearch(), waitUntilIndexReady: false));
+        var exception = await Assert.ThrowsAsync<RestApiException>(async () => await client.SearchMessagesAsync(GuildId, new LocalMessageSearch(), waitUntilIndexReady: false));
         Assert.That(exception!.StatusCode, Is.EqualTo(HttpResponseStatusCode.Accepted));
         Assert.That(exception.IsError(RestApiErrorCode.SearchMessagesError), Is.True);
     }
@@ -79,7 +79,7 @@ public class MessageSearchIndexNotReadyTests
         // Assert
         Assert.That(isCompletedBeforeRetryAfter, Is.False);
         Assert.That(requestCountBeforeRetryAfter, Is.EqualTo(1));
-        Assert.CatchAsync<OperationCanceledException>(async () => await searchTask);
+        await Assert.CatchAsync<OperationCanceledException>(async () => await searchTask);
     }
 
     [Test]

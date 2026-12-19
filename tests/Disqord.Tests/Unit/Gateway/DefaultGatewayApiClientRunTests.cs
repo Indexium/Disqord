@@ -25,7 +25,7 @@ public class DefaultGatewayApiClientRunTests
 
         shard.Stop(new InvalidOperationException("The shard broke."));
 
-        var exception = Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TestWait.Timeout));
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TestWait.Timeout));
         var shards = fixture.Factory.Shards;
         Assert.Multiple(() =>
         {
@@ -52,7 +52,7 @@ public class DefaultGatewayApiClientRunTests
 
         second.Stop(new WebSocketClosedException(4004, "Authentication failed."));
 
-        var exception = Assert.ThrowsAsync<WebSocketClosedException>(() => runTask.WaitAsync(TestWait.Timeout));
+        var exception = await Assert.ThrowsAsync<WebSocketClosedException>(() => runTask.WaitAsync(TestWait.Timeout));
         Assert.Multiple(() =>
         {
             Assert.That(exception!.CloseStatus, Is.EqualTo(4004));
@@ -110,7 +110,7 @@ public class DefaultGatewayApiClientRunTests
             shard.Stop(new WebSocketClosedException(4011, "Sharding required."));
         }
 
-        Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TestWait.Timeout));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.WaitAsync(TestWait.Timeout));
         Assert.Multiple(() =>
         {
             Assert.That(fixture.Factory.Shards, Has.Length.EqualTo(2));
@@ -128,7 +128,7 @@ public class DefaultGatewayApiClientRunTests
 
         shard.Stop(new WebSocketClosedException(4011, "Sharding required."));
 
-        var exception = Assert.ThrowsAsync<WebSocketClosedException>(() => runTask.WaitAsync(TestWait.Timeout));
+        var exception = await Assert.ThrowsAsync<WebSocketClosedException>(() => runTask.WaitAsync(TestWait.Timeout));
         Assert.Multiple(() =>
         {
             Assert.That(exception!.CloseStatus, Is.EqualTo(4011));

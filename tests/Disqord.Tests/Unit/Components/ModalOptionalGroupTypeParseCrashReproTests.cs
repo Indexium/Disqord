@@ -89,7 +89,7 @@ public sealed class ModalOptionalGroupTypeParseCrashReproTests
         ICommandExecutionStep typeParseStep = new DefaultExecutionSteps.TypeParse();
 
         // Act & Assert
-        var exception = Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
         {
             await typeParseStep.ExecuteAsync(context);
         });

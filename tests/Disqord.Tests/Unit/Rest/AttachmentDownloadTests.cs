@@ -73,7 +73,7 @@ public class AttachmentDownloadTests
     }
 
     [Test]
-    public void DownloadAsync_NonSuccessStatus_ThrowsAndDisposesResponse()
+    public async Task DownloadAsync_NonSuccessStatus_ThrowsAndDisposesResponse()
     {
         // Arrange
         var fixture = new Fixture
@@ -83,7 +83,7 @@ public class AttachmentDownloadTests
         };
 
         // Act
-        var exception = Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadAsync());
+        var exception = await Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadAsync());
 
         // Assert
         Assert.That(exception!.IsHttpError, Is.True);
@@ -94,7 +94,7 @@ public class AttachmentDownloadTests
     }
 
     [Test]
-    public void DownloadAsync_RequesterThrows_ThrowsAttachmentDownloadExceptionWrappingIt()
+    public async Task DownloadAsync_RequesterThrows_ThrowsAttachmentDownloadExceptionWrappingIt()
     {
         // Arrange
         var fixture = new Fixture();
@@ -102,7 +102,7 @@ public class AttachmentDownloadTests
         fixture.Requester.ExecuteException = requesterException;
 
         // Act
-        var exception = Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadAsync());
+        var exception = await Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadAsync());
 
         // Assert
         Assert.That(exception!.IsHttpError, Is.False);
@@ -112,7 +112,7 @@ public class AttachmentDownloadTests
     }
 
     [Test]
-    public void DownloadAsync_CancelledByCaller_ThrowsOperationCanceledExceptionUnwrapped()
+    public async Task DownloadAsync_CancelledByCaller_ThrowsOperationCanceledExceptionUnwrapped()
     {
         // Arrange
         var fixture = new Fixture();
@@ -120,18 +120,18 @@ public class AttachmentDownloadTests
         cancellationTokenSource.Cancel();
 
         // Act & Assert
-        Assert.ThrowsAsync<OperationCanceledException>(async () => await fixture.Attachment.DownloadAsync(cancellationTokenSource.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await fixture.Attachment.DownloadAsync(cancellationTokenSource.Token));
     }
 
     [Test]
-    public void DownloadToFileAsync_DirectoryDoesNotExist_ThrowsAttachmentDownloadExceptionWrappingIt()
+    public async Task DownloadToFileAsync_DirectoryDoesNotExist_ThrowsAttachmentDownloadExceptionWrappingIt()
     {
         // Arrange
         var fixture = new Fixture();
         var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName(), "image.png");
 
         // Act
-        var exception = Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadToFileAsync(path));
+        var exception = await Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadToFileAsync(path));
 
         // Assert
         Assert.That(exception!.IsHttpError, Is.False);
@@ -187,14 +187,14 @@ public class AttachmentDownloadTests
     }
 
     [Test]
-    public void DownloadToAsync_NonWritableDestination_ThrowsArgumentExceptionWithoutRequesting()
+    public async Task DownloadToAsync_NonWritableDestination_ThrowsArgumentExceptionWithoutRequesting()
     {
         // Arrange
         var fixture = new Fixture();
         using var destination = new MemoryStream(Body, false);
 
         // Act & Assert
-        Assert.ThrowsAsync<ArgumentException>(async () => await fixture.Attachment.DownloadToAsync(destination));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await fixture.Attachment.DownloadToAsync(destination));
         Assert.That(fixture.Requester.Request, Is.Null);
     }
 
@@ -220,7 +220,7 @@ public class AttachmentDownloadTests
     }
 
     [Test]
-    public void DownloadToFileAsync_NonSuccessStatus_DoesNotCreateFile()
+    public async Task DownloadToFileAsync_NonSuccessStatus_DoesNotCreateFile()
     {
         // Arrange
         var fixture = new Fixture
@@ -234,7 +234,7 @@ public class AttachmentDownloadTests
         try
         {
             // Act
-            Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadToFileAsync(path));
+            await Assert.ThrowsAsync<AttachmentDownloadException>(async () => await fixture.Attachment.DownloadToFileAsync(path));
 
             // Assert
             Assert.That(File.Exists(path), Is.False);

@@ -10,6 +10,8 @@
         <EmojiMapDataFile>$(MSBuildThisFileDirectory)Data\emoji-map.json</EmojiMapDataFile>
         <EmojiMapCompressionScript>$(MSBuildThisFileDirectory)CompressEmojiMapData.ps1</EmojiMapCompressionScript>
         <EmojiMapResourceName>Disqord.EmojiMap.emoji-map.json.gz</EmojiMapResourceName>
+        <EmojiMapShell>pwsh</EmojiMapShell>
+        <EmojiMapShell Condition="'$(OS)' == 'Windows_NT'">powershell.exe</EmojiMapShell>
     </PropertyGroup>
     <ItemGroup>
         <UpToDateCheckInput Include="$(EmojiMapDataFile);$(EmojiMapCompressionScript)"/>
@@ -19,7 +21,7 @@
     </ItemGroup>
     <Target Name="CompressEmojiMapData" Inputs="$(EmojiMapDataFile);$(EmojiMapCompressionScript);$(MSBuildProjectFullPath)" Outputs="$(IntermediateOutputPath)emoji-map.json.gz">
         <MakeDir Directories="$(IntermediateOutputPath)"/>
-        <Exec Command="pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(EmojiMapCompressionScript)&quot; -SourceFile &quot;$(EmojiMapDataFile)&quot; -DestinationFile &quot;$(IntermediateOutputPath)emoji-map.json.gz&quot;" EnvironmentVariables="NO_COLOR=1"/>
+        <Exec Command="$(EmojiMapShell) -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(EmojiMapCompressionScript)&quot; -SourceFile &quot;$(EmojiMapDataFile)&quot; -DestinationFile &quot;$(IntermediateOutputPath)emoji-map.json.gz&quot;" EnvironmentVariables="NO_COLOR=1"/>
     </Target>
     <Target Name="EmbedEmojiMapData" DependsOnTargets="CompressEmojiMapData" BeforeTargets="BeforeBuild">
         <ItemGroup>

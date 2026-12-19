@@ -5,6 +5,25 @@ namespace Disqord.Tests.Serialization;
 [TestFixture]
 public class PolymorphicSerializationTests : SerializationTestBase
 {
+    [TestCase("""{"items":[],"type":24}""", typeof(CollapsibleComponentJsonModel))]
+    [TestCase("""{"groups":[],"type":25}""", typeof(OverflowMenuComponentJsonModel))]
+    [TestCase("""{"label":"Edit","type":26}""", typeof(MenuActionItemComponentJsonModel))]
+    [TestCase("""{"custom_id":"accent","type":28}""", typeof(ColorPickerComponentJsonModel))]
+    public void Deserialize_ComponentTypeAfterPayload_UsesConcreteModel(string json, Type expected)
+    {
+        Assert.That(Deserialize<BaseComponentJsonModel>(json), Is.TypeOf(expected));
+    }
+
+    [Test]
+    public void Deserialize_ModalColorPicker_PreservesSelectedColor()
+    {
+        const string json = """{"custom_id":"accent","type":28,"value":16711680}""";
+        var result = Deserialize<ModalBaseComponentJsonModel>(json);
+
+        Assert.That(result, Is.TypeOf<ModalColorPickerComponentJsonModel>());
+        Assert.That(((ModalColorPickerComponentJsonModel) result).Value, Is.EqualTo(16711680));
+    }
+
     [Test]
     public void Deserialize_ButtonComponent_ReturnsComponentJsonModel()
     {

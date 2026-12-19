@@ -63,33 +63,33 @@ public class NoContentResponseTests
     }
 
     [Test]
-    public void DeleteWebhookMessageAsync_NoContentResponse_DoesNotThrow()
+    public async Task DeleteWebhookMessageAsync_NoContentResponse_DoesNotThrow()
     {
         // Arrange
         var apiClient = CreateApiClient(NoContent());
 
         // Act & Assert
-        Assert.DoesNotThrowAsync(async () => await apiClient.DeleteWebhookMessageAsync(WebhookId, WebhookToken, MessageId));
+        await Assert.DoesNotThrowAsync(async () => await apiClient.DeleteWebhookMessageAsync(WebhookId, WebhookToken, MessageId));
     }
 
     [Test]
-    public void DeleteApplicationEmojiAsync_NoContentResponse_DoesNotThrow()
+    public async Task DeleteApplicationEmojiAsync_NoContentResponse_DoesNotThrow()
     {
         // Arrange
         var apiClient = CreateApiClient(NoContent());
 
         // Act & Assert
-        Assert.DoesNotThrowAsync(async () => await apiClient.DeleteApplicationEmojiAsync(ApplicationId, EmojiId));
+        await Assert.DoesNotThrowAsync(async () => await apiClient.DeleteApplicationEmojiAsync(ApplicationId, EmojiId));
     }
 
     [Test]
-    public void DeleteTestEntitlementAsync_NoContentResponse_DoesNotThrow()
+    public async Task DeleteTestEntitlementAsync_NoContentResponse_DoesNotThrow()
     {
         // Arrange
         var apiClient = CreateApiClient(NoContent());
 
         // Act & Assert
-        Assert.DoesNotThrowAsync(async () => await apiClient.DeleteTestEntitlementAsync(ApplicationId, EntitlementId));
+        await Assert.DoesNotThrowAsync(async () => await apiClient.DeleteTestEntitlementAsync(ApplicationId, EntitlementId));
     }
 
     [Test]

@@ -69,7 +69,7 @@ public class DefaultRestRequesterExecuteAuxiliaryTests
     }
 
     [Test]
-    public void ExecuteAuxiliaryAsync_RelativeUri_ThrowsArgumentException()
+    public async Task ExecuteAuxiliaryAsync_RelativeUri_ThrowsArgumentException()
     {
         // Arrange
         var factory = new RecordingHttpClientFactory();
@@ -77,7 +77,7 @@ public class DefaultRestRequesterExecuteAuxiliaryTests
         using var request = new DefaultHttpRequest(HttpRequestMethod.Get, new Uri("attachments/1/2/image.png", UriKind.Relative), null, HttpCompletionMode.HeadersRead);
 
         // Act & Assert
-        Assert.ThrowsAsync<ArgumentException>(async () => await requester.ExecuteAuxiliaryAsync(request));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await requester.ExecuteAuxiliaryAsync(request));
         Assert.That(factory.Clients[1].Requests, Is.Empty);
     }
 
