@@ -20,9 +20,18 @@ internal sealed class JsonNodeConverter : JsonConverter<IJsonNode>
         }
 
         var currentBuffer = DefaultJsonSerializer.CurrentUtf8Buffer;
-        if (!currentBuffer.IsEmpty && !reader.HasValueSequence && reader.IsFinalBlock)
+        // The reader's positions can't index the buffer directly, as nested Deserialize() calls
+        // use a reader that is scoped to the nested value and counts from its start.
+        // Overlaps() finds the token itself; it never matches empty strings, which use the fallback.
+        if (!reader.HasValueSequence && reader.IsFinalBlock && currentBuffer.Span.Overlaps(reader.ValueSpan, out var start))
         {
-            var start = (int) reader.TokenStartIndex;
+            if (tokenType == JsonTokenType.String)
+            {
+                // ValueSpan excludes the quotes.
+                start--;
+            }
+
+            var tokenStart = reader.TokenStartIndex;
             if (tokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
             {
                 if (!reader.TrySkip())
@@ -31,10 +40,10 @@ internal sealed class JsonNodeConverter : JsonConverter<IJsonNode>
                 }
             }
 
-            var end = (int) reader.BytesConsumed;
-            if ((uint) start <= (uint) end && end <= currentBuffer.Length)
+            var length = (int) (reader.BytesConsumed - tokenStart);
+            if (start >= 0 && length <= currentBuffer.Length - start)
             {
-                var slice = currentBuffer.Slice(start, end - start);
+                var slice = currentBuffer.Slice(start, length);
                 if (DefaultJsonSerializer.MustCopyUtf8Buffer)
                 {
                     slice = slice.ToArray();
